@@ -1,0 +1,536 @@
+// Copyright (c) 2026 OpenAgenet contributors
+//
+// Initial author: JINLIANG XU
+// Email: jlxufly@gmail.com
+
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::Mutex;
+
+use crate::domain::{SubjectType, is_subject_authorized};
+use crate::store::{Store, status_code_from_label};
+use crate::sync::SyncService;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub store: Arc<Mutex<Store>>,
+    pub sync_service: Arc<SyncService>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SubjectQuery {
+    subject_type: Option<u8>,
+    status: Option<String>,
+    domain: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EventsQuery {
+    limit: Option<u64>,
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/summary", get(summary))
+        .route("/v1/status", get(status))
+        .route("/v1/initializations", get(initializations))
+        .route("/v1/subjects", get(subjects))
+        .route("/v1/registrars", get(registrars))
+        .route("/v1/discoveries", get(discoveries))
+        .route("/v1/vc-issuers", get(vc_issuers))
+        .route("/v1/subjects/{subject_type}/{subject_did}", get(subject))
+        .route(
+            "/v1/subjects/{subject_type}/{subject_did}/authorized",
+            get(authorized),
+        )
+        .route(
+            "/v1/subjects/{subject_type}/{subject_did}/governance-active",
+            get(governance_active),
+        )
+        .route("/v1/events", get(events))
+        .route("/v1/raw-events", get(raw_events))
+        .route("/v1/admin/sync-once", post(sync_once))
+        .with_state(state)
+}
+
+async fn health(State(state): State<AppState>) -> Result<Json<serde_json::Value>, StatusCode> {
+    let store = state.store.lock().await;
+    let status = store
+        .status()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let healthy = !status.sequence_gap_detected && !status.digest_gap_detected;
+    Ok(Json(json!({
+        "healthy": healthy,
+        "sequence_gap_detected": status.sequence_gap_detected,
+        "digest_gap_detected": status.digest_gap_detected,
+        "last_processed_checkpoint": status.last_processed_checkpoint,
+        "last_sync_at_ms": status.last_sync_at_ms
+    })))
+}
+
+async fn status(State(state): State<AppState>) -> Result<Json<serde_json::Value>, StatusCode> {
+    let store = state.store.lock().await;
+    let status = store
+        .status()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(
+        serde_json::to_value(status).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    ))
+}
+
+async fn summary(State(state): State<AppState>) -> Result<Json<serde_json::Value>, StatusCode> {
+    let store = state.store.lock().await;
+    let summary = store
+        .summary()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(
+        serde_json::to_value(summary).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    ))
+}
+
+async fn initializations(
+    State(state): State<AppState>,
+    Query(query): Query<EventsQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let limit = query.limit.unwrap_or(10).clamp(1, 100);
+    let store = state.store.lock().await;
+    let initializations = store
+        .initializations(limit)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({ "initializations": initializations })))
+}
+
+async fn subjects(
+    State(state): State<AppState>,
+    Query(query): Query<SubjectQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let status = query.status.as_deref().and_then(status_code_from_label);
+    let store = state.store.lock().await;
+    let subjects = store
+        .subjects(query.subject_type, status, query.domain.as_deref())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({ "subjects": subjects })))
+}
+
+async fn registrars(
+    State(state): State<AppState>,
+    Query(query): Query<SubjectQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    role_subjects(state, SubjectType::Registrar.code(), query).await
+}
+
+async fn discoveries(
+    State(state): State<AppState>,
+    Query(query): Query<SubjectQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    role_subjects(state, SubjectType::Discovery.code(), query).await
+}
+
+async fn vc_issuers(
+    State(state): State<AppState>,
+    Query(query): Query<SubjectQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    role_subjects(state, SubjectType::VcIssuer.code(), query).await
+}
+
+async fn role_subjects(
+    state: AppState,
+    subject_type: u8,
+    query: SubjectQuery,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let status = query.status.as_deref().and_then(status_code_from_label);
+    let store = state.store.lock().await;
+    let subjects = store
+        .subjects(Some(subject_type), status, query.domain.as_deref())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({ "subjects": subjects })))
+}
+
+async fn subject(
+    State(state): State<AppState>,
+    Path((subject_type, subject_did)): Path<(u8, String)>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let store = state.store.lock().await;
+    let subject = store
+        .subject(subject_type, &subject_did)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    match subject {
+        Some(subject) => Ok(Json(
+            serde_json::to_value(subject).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        )),
+        None => Err(StatusCode::NOT_FOUND),
+    }
+}
+
+async fn authorized(
+    State(state): State<AppState>,
+    Path((subject_type, subject_did)): Path<(u8, String)>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    subject_governance_decision(state, subject_type, subject_did).await
+}
+
+async fn governance_active(
+    State(state): State<AppState>,
+    Path((subject_type, subject_did)): Path<(u8, String)>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    subject_governance_decision(state, subject_type, subject_did).await
+}
+
+async fn subject_governance_decision(
+    state: AppState,
+    subject_type: u8,
+    subject_did: String,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let store = state.store.lock().await;
+    let subject = store
+        .subject(subject_type, &subject_did)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut decision = is_subject_authorized(subject.as_ref(), now_ms());
+    if subject.is_none() {
+        decision.subject_type_code = subject_type;
+        decision.subject_type = SubjectType::from_code(subject_type).label();
+        decision.subject_did = subject_did;
+    }
+    Ok(Json(json!({
+        "governance_active": decision.authorized,
+        "authorized": decision.authorized,
+        "reason": decision.reason,
+        "subject_type": decision.subject_type,
+        "subject_type_code": decision.subject_type_code,
+        "subject_did": decision.subject_did,
+        "status": decision.status,
+        "effective_from_ms": decision.effective_from_ms,
+        "expires_at_ms": decision.expires_at_ms,
+        "scope": "chain_governance_state_only",
+        "note": "This decision does not verify Root-issued authorization VCs."
+    })))
+}
+
+async fn events(
+    State(state): State<AppState>,
+    Query(query): Query<EventsQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let limit = query.limit.unwrap_or(100).clamp(1, 1000);
+    let store = state.store.lock().await;
+    let events = store
+        .governance_events(limit)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({ "events": events })))
+}
+
+async fn raw_events(
+    State(state): State<AppState>,
+    Query(query): Query<EventsQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let limit = query.limit.unwrap_or(100).clamp(1, 1000);
+    let store = state.store.lock().await;
+    let events = store
+        .raw_events(limit)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({ "events": events })))
+}
+
+async fn sync_once(State(state): State<AppState>) -> Result<Json<serde_json::Value>, StatusCode> {
+    let summary = state
+        .sync_service
+        .sync_once()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    Ok(Json(
+        serde_json::to_value(summary).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    ))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use serde_json::Value;
+    use tokio::sync::Mutex;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::config::IndexerConfig;
+    use crate::domain::{GovernanceExecutionEvent, SubjectStatus, SuiEventEnvelope, action_label};
+    use async_trait::async_trait;
+
+    use crate::event_source::{BulletinEventSource, EventCursor, EventPage};
+    use crate::store::Store;
+    use crate::sync::SyncService;
+
+    struct NoopEventSource;
+
+    #[async_trait]
+    impl BulletinEventSource for NoopEventSource {
+        async fn fetch_page(&self, _cursor: Option<EventCursor>) -> anyhow::Result<EventPage> {
+            Ok(EventPage {
+                source: self.source_name().to_string(),
+                ..EventPage::default()
+            })
+        }
+
+        async fn latest_checkpoint(&self) -> anyhow::Result<Option<u64>> {
+            Ok(None)
+        }
+
+        fn source_name(&self) -> &'static str {
+            "test_noop"
+        }
+    }
+
+    fn envelope(tx: &str, sequence: u64) -> SuiEventEnvelope {
+        SuiEventEnvelope {
+            tx_digest: tx.to_string(),
+            event_seq: 0,
+            package_id: "0xpackage".to_string(),
+            event_type: "0xpackage::bulletin::GovernanceExecutionEvent".to_string(),
+            checkpoint: Some(sequence),
+            timestamp_ms: Some(1000),
+            cursor_tx_digest: tx.to_string(),
+            cursor_event_seq: 0,
+            parsed_json: serde_json::json!({}),
+            raw_json: serde_json::json!({}),
+        }
+    }
+
+    fn governance(
+        sequence: u64,
+        event_type: u8,
+        subject_type: u8,
+        subject_did: &str,
+        status: u8,
+        domains: Vec<String>,
+        previous: &str,
+        digest: &str,
+    ) -> GovernanceExecutionEvent {
+        GovernanceExecutionEvent {
+            event_type,
+            event_label: action_label(event_type),
+            sequence,
+            root_authority_did: "did:oan:AGRT:test".to_string(),
+            proposal_id: sequence,
+            committee_type: 2,
+            target_address: "0xabc".to_string(),
+            subject_did: subject_did.to_string(),
+            subject_type,
+            subject_type_label: SubjectType::from_code(subject_type).label(),
+            subject_status: status,
+            subject_status_label: SubjectStatus::from_code(status).label(),
+            authorized_domains: domains,
+            effective_from_ms: 0,
+            expires_at_ms: 0,
+            policy_hash: "policy".to_string(),
+            metadata_hash: "metadata".to_string(),
+            previous_event_digest: previous.to_string(),
+            event_digest: digest.to_string(),
+            emitted_at_ms: 1000 + sequence,
+        }
+    }
+
+    fn test_app() -> axum::Router {
+        let store = Store::open_in_memory().unwrap();
+        store.migrate().unwrap();
+        store
+            .upsert_static_config("0xpackage", Some("0xbulletin"))
+            .unwrap();
+        store
+            .apply_governance_event(
+                &envelope("tx-1", 1),
+                &governance(
+                    1,
+                    21,
+                    SubjectType::Registrar.code(),
+                    "did:oan:INRG:active",
+                    SubjectStatus::Active.code(),
+                    vec![],
+                    "",
+                    "d1",
+                ),
+            )
+            .unwrap();
+        store
+            .apply_governance_event(
+                &envelope("tx-2", 2),
+                &governance(
+                    2,
+                    31,
+                    SubjectType::Discovery.code(),
+                    "did:oan:INDS:active",
+                    SubjectStatus::Active.code(),
+                    vec!["openagenet.local".to_string()],
+                    "d1",
+                    "d2",
+                ),
+            )
+            .unwrap();
+        store
+            .apply_governance_event(
+                &envelope("tx-3", 3),
+                &governance(
+                    3,
+                    24,
+                    SubjectType::Registrar.code(),
+                    "did:oan:INRG:revoked",
+                    SubjectStatus::Revoked.code(),
+                    vec![],
+                    "d2",
+                    "d3",
+                ),
+            )
+            .unwrap();
+        store
+            .apply_governance_event(
+                &envelope("tx-4", 4),
+                &governance(
+                    4,
+                    41,
+                    SubjectType::VcIssuer.code(),
+                    "did:oan:INVC:active",
+                    SubjectStatus::Active.code(),
+                    vec![],
+                    "d3",
+                    "d4",
+                ),
+            )
+            .unwrap();
+        store
+            .apply_governance_event(
+                &envelope("tx-5", 5),
+                &governance(
+                    5,
+                    33,
+                    SubjectType::Discovery.code(),
+                    "did:oan:INDS:suspended",
+                    SubjectStatus::Suspended.code(),
+                    vec!["paused.openagenet.local".to_string()],
+                    "d4",
+                    "d5",
+                ),
+            )
+            .unwrap();
+
+        let shared_store = Arc::new(Mutex::new(store));
+        let config = IndexerConfig::default();
+        let sync_service = Arc::new(SyncService::new(
+            config,
+            Arc::new(NoopEventSource),
+            Arc::clone(&shared_store),
+        ));
+        router(AppState {
+            store: shared_store,
+            sync_service,
+        })
+    }
+
+    async fn get_json(app: axum::Router, uri: &str) -> (StatusCode, Value) {
+        let response = app
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn api_reports_summary_and_role_filters() {
+        let app = test_app();
+        let (status, summary) = get_json(app.clone(), "/v1/summary").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(summary["governance_event_count"], 5);
+        assert_eq!(summary["active_registrar_count"], 1);
+        assert_eq!(summary["active_discovery_count"], 1);
+        assert_eq!(summary["active_vc_issuer_count"], 1);
+
+        let (status, registrars) = get_json(app.clone(), "/v1/registrars?status=active").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(registrars["subjects"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            registrars["subjects"][0]["subject_did"],
+            "did:oan:INRG:active"
+        );
+
+        let (status, discoveries) =
+            get_json(app, "/v1/discoveries?status=active&domain=openagenet.local").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(discoveries["subjects"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            discoveries["subjects"][0]["subject_did"],
+            "did:oan:INDS:active"
+        );
+    }
+
+    #[tokio::test]
+    async fn api_reports_vc_issuers_and_status_filters() {
+        let app = test_app();
+        let (status, issuers) = get_json(app.clone(), "/v1/vc-issuers?status=active").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(issuers["subjects"].as_array().unwrap().len(), 1);
+        assert_eq!(issuers["subjects"][0]["subject_did"], "did:oan:INVC:active");
+
+        let (status, suspended) = get_json(app.clone(), "/v1/subjects?status=suspended").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(suspended["subjects"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            suspended["subjects"][0]["subject_did"],
+            "did:oan:INDS:suspended"
+        );
+
+        let (status, unmatched_domain) = get_json(
+            app,
+            "/v1/discoveries?status=active&domain=paused.openagenet.local",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(unmatched_domain["subjects"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn api_governance_active_scope_is_chain_state_only() {
+        let app = test_app();
+        let (status, active) = get_json(
+            app.clone(),
+            "/v1/subjects/1/did:oan:INRG:active/governance-active",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(active["governance_active"], true);
+        assert_eq!(active["authorized"], true);
+        assert_eq!(active["scope"], "chain_governance_state_only");
+
+        let (status, revoked) =
+            get_json(app, "/v1/subjects/1/did:oan:INRG:revoked/governance-active").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(revoked["governance_active"], false);
+        assert_eq!(revoked["reason"], "revoked");
+    }
+
+    #[tokio::test]
+    async fn api_reports_not_found_governance_decision_without_404() {
+        let app = test_app();
+        let (status, missing) =
+            get_json(app, "/v1/subjects/3/did:oan:INVC:missing/governance-active").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(missing["governance_active"], false);
+        assert_eq!(missing["reason"], "not_found");
+        assert_eq!(missing["subject_type"], "vc_issuer");
+        assert_eq!(missing["subject_did"], "did:oan:INVC:missing");
+    }
+}

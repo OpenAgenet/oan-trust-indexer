@@ -1187,6 +1187,12 @@ mod tests {
                 SubjectStatus::Active.code(),
             ),
             (
+                25,
+                SubjectType::Registrar.code(),
+                "did:oan:INRG:all-events",
+                SubjectStatus::Active.code(),
+            ),
+            (
                 22,
                 SubjectType::Registrar.code(),
                 "did:oan:INRG:all-events",
@@ -1262,7 +1268,7 @@ mod tests {
 
         for (event_type, subject_type, subject_did, subject_status) in cases {
             let digest = format!("digest-{sequence}");
-            let domains = if event_type == 32 {
+            let domains = if event_type == 25 || event_type == 32 {
                 vec!["domain-a".to_string(), "domain-b".to_string()]
             } else {
                 Vec::new()

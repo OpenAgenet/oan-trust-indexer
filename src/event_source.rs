@@ -66,6 +66,7 @@ pub struct GraphQlEventSource {
     client: reqwest::Client,
     endpoint: String,
     event_types: Vec<String>,
+    emitting_package_ids: Vec<String>,
 }
 
 impl GraphQlEventSource {
@@ -78,7 +79,12 @@ impl GraphQlEventSource {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_millis(config.chain.request_timeout_ms))
             .build()?;
-        let package = config.chain.package_id.trim_end_matches("::").to_string();
+        let package = config
+            .chain
+            .event_type_package_id()
+            .trim_end_matches("::")
+            .to_string();
+        let emitting_package_ids = config.chain.emitting_package_ids();
         Ok(Self {
             config,
             client,
@@ -87,6 +93,7 @@ impl GraphQlEventSource {
                 format!("{package}::bulletin::{EVENT_BULLETIN_INITIALIZED}"),
                 format!("{package}::bulletin::{EVENT_GOVERNANCE_EXECUTION}"),
             ],
+            emitting_package_ids,
         })
     }
 
@@ -167,6 +174,14 @@ impl BulletinEventSource for GraphQlEventSource {
                     node,
                     page.events.len() as u64,
                 )?;
+                if !self.emitting_package_ids.is_empty()
+                    && !self
+                        .emitting_package_ids
+                        .iter()
+                        .any(|id| id == &envelope.package_id)
+                {
+                    continue;
+                }
                 page.latest_checkpoint = page.latest_checkpoint.max(envelope.checkpoint);
                 page.events.push(envelope);
             }
@@ -258,7 +273,7 @@ impl BulletinEventSource for CheckpointAuditEventSource {
         for checkpoint in start..=end {
             let permit = Arc::clone(&semaphore).acquire_owned().await?;
             let client = self.client.clone();
-            let package_id = self.config.chain.package_id.clone();
+            let emitting_package_ids = self.config.chain.emitting_package_ids();
             let attempts = self.config.sync.retry_attempts;
             let base_delay = self.config.sync.retry_base_delay_ms;
             let rate_limit = self.config.sync.rate_limit_ms;
@@ -269,8 +284,12 @@ impl BulletinEventSource for CheckpointAuditEventSource {
                 }
                 let result = retry_async(attempts, base_delay, || {
                     let client = client.clone();
-                    let package_id = package_id.clone();
-                    async move { client.checkpoint_events(&package_id, checkpoint).await }
+                    let emitting_package_ids = emitting_package_ids.clone();
+                    async move {
+                        client
+                            .checkpoint_events(&emitting_package_ids, checkpoint)
+                            .await
+                    }
                 })
                 .await;
                 (checkpoint, result)
@@ -446,6 +465,9 @@ fn graph_ql_event_to_envelope(
         .transaction_module
         .and_then(|module| module.package)
         .and_then(|package| package.address);
+    let emitting_package_id = module_package
+        .clone()
+        .unwrap_or_else(|| package_id.to_string());
     let sender = node.sender.and_then(|sender| sender.address);
     let raw_json = json!({
         "source": "event_query",
@@ -461,7 +483,7 @@ fn graph_ql_event_to_envelope(
     Ok(SuiEventEnvelope {
         tx_digest: tx_digest.clone(),
         event_seq,
-        package_id: package_id.to_string(),
+        package_id: emitting_package_id,
         event_type,
         checkpoint: None,
         timestamp_ms,
@@ -516,6 +538,26 @@ mod tests {
                     config.chain.package_id
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn graph_ql_event_source_can_use_original_event_type_package_after_upgrade() {
+        let mut config = IndexerConfig::default();
+        config.chain.package_id = "0x222".to_string();
+        config.chain.event_type_package_id = Some("0x111".to_string());
+        config.chain.emitting_package_ids = vec!["0x111".to_string(), "0x222".to_string()];
+        let source = GraphQlEventSource::new(config).unwrap();
+        assert_eq!(
+            source.event_types(),
+            &[
+                "0x111::bulletin::BulletinInitializedEvent".to_string(),
+                "0x111::bulletin::GovernanceExecutionEvent".to_string(),
+            ]
+        );
+        assert_eq!(
+            source.emitting_package_ids,
+            vec!["0x111".to_string(), "0x222".to_string()]
         );
     }
 
@@ -584,6 +626,7 @@ mod tests {
 
         assert_eq!(envelope.tx_digest, "tx-digest");
         assert_eq!(envelope.event_seq, 7);
+        assert_eq!(envelope.package_id, "0xpackage");
         assert_eq!(envelope.timestamp_ms, Some(1_780_534_923_000));
         assert_eq!(envelope.parsed_json["event_type"], 21);
         assert_eq!(envelope.raw_json["sender"], "0xsender");

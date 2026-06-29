@@ -28,10 +28,15 @@ cargo run -- --config local-indexer.toml sync-once
 cargo run -- --config local-indexer.toml serve
 ```
 
-The default generated config points to the current OAN mainnet bulletin package
-and uses paginated event queries filtered by the OAN bulletin package, module,
-and event types. This is the normal backfill and tailing mode because it only
-pays RPC and storage cost for relevant bulletin events.
+The default generated config points to the original OAN mainnet bulletin event
+type package and uses paginated event queries filtered by bulletin event types.
+After an upgradeable Sui package is upgraded, governance Move calls use the
+current package ID, but emitted event types still use the original defining
+package ID. Keep `chain.package_id` on the original event-type package for
+event-query indexing, or set `chain.event_type_package_id` explicitly when
+`chain.package_id` points to the current operational package. In
+`checkpoint_audit` mode, include both the original and upgraded package IDs in
+`chain.emitting_package_ids` so upgraded governance events are accepted.
 
 ## HTTP API
 
@@ -78,6 +83,12 @@ ignored by git.
 
 Important sync fields:
 
+- `chain.package_id`: the bulletin package used by this indexer config. For an
+  upgraded package, this can be the current package ID.
+- `chain.event_type_package_id`: optional event struct defining package. Sui
+  upgradeable package events keep the original package in the event type.
+- `chain.emitting_package_ids`: optional accepted event emitting packages,
+  useful for checkpoint audit after package upgrades.
 - `sync.event_source = "event_query"`: default mode. It queries bulletin events
   by package/module/event type with paginated cursors and persists the event
   cursor after applying the page.

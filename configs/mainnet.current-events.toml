@@ -1,11 +1,16 @@
 [chain]
 grpc_endpoint = "https://fullnode.mainnet.sui.io"
 event_query_endpoint = "https://rpc.ankr.com/http/sui_graphql"
-package_id = "0x1b602d575ddf1ced075f9d2986bfe53cd7d4e59967ec26a0d949009c7b2c9d6c"
+package_id = "0x232f984a25ceb8358290a8bae594078deca2d670a80c8d57d291d64a491d7fd5"
+event_type_package_id = "0x1b602d575ddf1ced075f9d2986bfe53cd7d4e59967ec26a0d949009c7b2c9d6c"
+emitting_package_ids = [
+  "0x1b602d575ddf1ced075f9d2986bfe53cd7d4e59967ec26a0d949009c7b2c9d6c",
+  "0x232f984a25ceb8358290a8bae594078deca2d670a80c8d57d291d64a491d7fd5",
+]
 bulletin_object_id = "0xb900fb0dc1ebd58fbc4d0c697d644c861578ed948e26638836e338de0d1a3b46"
 request_timeout_ms = 15000
-checkpoint_batch_size = 1000
-start_checkpoint = 282951251
+checkpoint_batch_size = 265
+start_checkpoint = 292489670
 
 [database]
 path = "data/mainnet-current-events.sqlite"
@@ -14,12 +19,12 @@ path = "data/mainnet-current-events.sqlite"
 listen_addr = "127.0.0.1:8088"
 
 [sync]
-event_source = "event_query"
+event_source = "checkpoint_audit"
 poll_enabled = false
 sync_on_start = false
 poll_interval_ms = 10000
-max_pages_per_sync = 6
-event_page_size = 100
+max_pages_per_sync = 1
+event_page_size = 50
 retry_attempts = 3
 retry_base_delay_ms = 500
 rate_limit_ms = 100

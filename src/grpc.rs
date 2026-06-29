@@ -44,7 +44,7 @@ impl SuiGrpcClient {
 
     pub async fn checkpoint_events(
         &self,
-        package_id: &str,
+        emitting_package_ids: &[String],
         checkpoint: u64,
     ) -> anyhow::Result<Vec<SuiEventEnvelope>> {
         let mut client = self.client.clone().ledger_client();
@@ -77,7 +77,8 @@ impl SuiGrpcClient {
                 .transpose()?;
             if let Some(events) = transaction.events {
                 for (event_index, event) in events.events.into_iter().enumerate() {
-                    if event.package_id.as_deref() != Some(package_id) {
+                    let package_id = event.package_id.unwrap_or_default();
+                    if !emitting_package_ids.iter().any(|id| id == &package_id) {
                         continue;
                     }
                     if event.module.as_deref() != Some("bulletin") {
@@ -103,7 +104,7 @@ impl SuiGrpcClient {
                     envelopes.push(SuiEventEnvelope {
                         tx_digest: tx_digest.clone(),
                         event_seq: event_index as u64,
-                        package_id: package_id.to_string(),
+                        package_id: package_id.clone(),
                         event_type,
                         checkpoint: Some(sequence),
                         timestamp_ms,

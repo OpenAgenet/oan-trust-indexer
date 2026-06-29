@@ -22,10 +22,28 @@ pub struct ChainConfig {
     pub grpc_endpoint: String,
     pub event_query_endpoint: Option<String>,
     pub package_id: String,
+    pub event_type_package_id: Option<String>,
+    #[serde(default)]
+    pub emitting_package_ids: Vec<String>,
     pub bulletin_object_id: Option<String>,
     pub request_timeout_ms: u64,
     pub checkpoint_batch_size: u64,
     pub start_checkpoint: Option<u64>,
+}
+
+impl ChainConfig {
+    pub fn event_type_package_id(&self) -> &str {
+        self.event_type_package_id
+            .as_deref()
+            .unwrap_or(&self.package_id)
+    }
+
+    pub fn emitting_package_ids(&self) -> Vec<String> {
+        if self.emitting_package_ids.is_empty() {
+            return vec![self.package_id.clone()];
+        }
+        self.emitting_package_ids.clone()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +85,8 @@ impl Default for IndexerConfig {
                 event_query_endpoint: Some("https://rpc.ankr.com/http/sui_graphql".to_string()),
                 package_id: "0x1b602d575ddf1ced075f9d2986bfe53cd7d4e59967ec26a0d949009c7b2c9d6c"
                     .to_string(),
+                event_type_package_id: None,
+                emitting_package_ids: Vec::new(),
                 bulletin_object_id: Some(
                     "0xb900fb0dc1ebd58fbc4d0c697d644c861578ed948e26638836e338de0d1a3b46"
                         .to_string(),
@@ -119,6 +139,12 @@ impl IndexerConfig {
 
     pub fn validate(&self) -> anyhow::Result<()> {
         validate_object_id("package_id", &self.chain.package_id)?;
+        if let Some(value) = &self.chain.event_type_package_id {
+            validate_object_id("event_type_package_id", value)?;
+        }
+        for (index, value) in self.chain.emitting_package_ids.iter().enumerate() {
+            validate_object_id(&format!("emitting_package_ids[{index}]"), value)?;
+        }
         if let Some(value) = &self.chain.bulletin_object_id {
             validate_object_id("bulletin_object_id", value)?;
         }
@@ -167,6 +193,27 @@ mod tests {
     #[test]
     fn default_config_is_valid_for_event_query_mode() {
         IndexerConfig::default().validate().unwrap();
+    }
+
+    #[test]
+    fn package_helpers_are_backward_compatible() {
+        let mut config = IndexerConfig::default();
+        assert_eq!(
+            config.chain.event_type_package_id(),
+            config.chain.package_id
+        );
+        assert_eq!(
+            config.chain.emitting_package_ids(),
+            vec![config.chain.package_id.clone()]
+        );
+
+        config.chain.event_type_package_id = Some("0xabc".to_string());
+        config.chain.emitting_package_ids = vec!["0xdef".to_string(), "0x123".to_string()];
+        assert_eq!(config.chain.event_type_package_id(), "0xabc");
+        assert_eq!(
+            config.chain.emitting_package_ids(),
+            vec!["0xdef".to_string(), "0x123".to_string()]
+        );
     }
 
     #[test]
@@ -286,6 +333,26 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("bulletin_object_id")
+        );
+
+        config.chain.bulletin_object_id = None;
+        config.chain.event_type_package_id = Some("bad".to_string());
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("event_type_package_id")
+        );
+
+        config.chain.event_type_package_id = None;
+        config.chain.emitting_package_ids = vec!["bad".to_string()];
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("emitting_package_ids")
         );
     }
 }

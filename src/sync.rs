@@ -149,6 +149,7 @@ impl SyncService {
                 governance_events.push((envelope.clone(), event));
             }
         }
+        governance_events.sort_by(|left, right| left.1.sequence.cmp(&right.1.sequence));
         let last_processed_checkpoint = page
             .events
             .iter()

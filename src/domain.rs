@@ -108,6 +108,7 @@ pub fn action_label(code: u8) -> String {
         22 => "registrar_suspend",
         23 => "registrar_recover",
         24 => "registrar_revoke",
+        25 => "registrar_domains_update",
         31 => "discovery_authorize",
         32 => "discovery_domains_update",
         33 => "discovery_suspend",
@@ -344,6 +345,7 @@ mod tests {
             (22, "registrar_suspend"),
             (23, "registrar_recover"),
             (24, "registrar_revoke"),
+            (25, "registrar_domains_update"),
             (31, "discovery_authorize"),
             (32, "discovery_domains_update"),
             (33, "discovery_suspend"),
@@ -408,6 +410,10 @@ mod tests {
             ("ACTION_REGISTRAR_SUSPEND", "registrar_suspend"),
             ("ACTION_REGISTRAR_RECOVER", "registrar_recover"),
             ("ACTION_REGISTRAR_REVOKE", "registrar_revoke"),
+            (
+                "ACTION_REGISTRAR_DOMAINS_UPDATE",
+                "registrar_domains_update",
+            ),
             ("ACTION_DISCOVERY_AUTHORIZE", "discovery_authorize"),
             (
                 "ACTION_DISCOVERY_DOMAINS_UPDATE",

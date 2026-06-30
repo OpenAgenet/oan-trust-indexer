@@ -4,8 +4,10 @@ event_query_endpoint = "https://rpc.ankr.com/http/sui_graphql"
 package_id = "0x1b602d575ddf1ced075f9d2986bfe53cd7d4e59967ec26a0d949009c7b2c9d6c"
 # Keep package_id at the package used for operations. After Sui package upgrades,
 # event_type_package_id should stay on the original package that defined the
-# event structs, while emitting_package_ids should include every upgraded
-# package version that may emit bulletin events.
+# event structs, while emitting_package_ids should include every package
+# version that has ever emitted bulletin events, including intermediate
+# upgraded packages. A missing intermediate package can create sequence and
+# digest gaps even when the original and current packages are present.
 # event_type_package_id = "0x1b602d575ddf1ced075f9d2986bfe53cd7d4e59967ec26a0d949009c7b2c9d6c"
 # emitting_package_ids = [
 #   "0x1b602d575ddf1ced075f9d2986bfe53cd7d4e59967ec26a0d949009c7b2c9d6c",

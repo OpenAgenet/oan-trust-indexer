@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/OpenAgenet/oan-trust-indexer"
+description = "Read-side trust indexer for OAN bulletin events and authorization state projection."
+readme = "README.md"
+keywords = ["oan", "trust", "indexer", "sui", "bulletin"]
+categories = ["network-programming", "web-programming"]
 
 [dependencies]
 anyhow = "1"

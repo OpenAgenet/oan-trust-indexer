@@ -6,18 +6,24 @@ Email: jlxufly@gmail.com
 
 # OAN Trust Indexer
 
-`oan-trust-indexer` is a Rust read-side service for the OpenAgenet on-chain
-bulletin. It indexes bulletin contract events, materializes infrastructure
-authorization state, and exposes stable OAN HTTP APIs for Root, Registrar,
-Discovery, and third-party VC issuer nodes.
+`oan-trust-indexer` is a Rust read-side service for the OpenAgenet (OAN)
+on-chain bulletin in the Internet of Agents (IoA). It indexes blockchain
+governance events, materializes infrastructure authorization state, and exposes
+stable OAN HTTP APIs for Root, Registrar, Discovery, and third-party VC issuer
+nodes.
 
 The indexer does not hold governance keys and does not submit chain
 transactions. It is a read-side projection service.
 
+Within OAN, the indexer is the bridge between blockchain governance and runtime
+trust decisions. Service nodes use its projection together with Root-issued
+authorization credentials; the indexer alone does not make a node fully
+trusted.
+
 ## License
 
 This governance and trust infrastructure repository is licensed under
-`Apache-2.0`. Brand and official OpenAgenet / OAN identity rights are reserved
+`Apache-2.0`. Brand and official OpenAgenet (OAN) identity rights are reserved
 separately.
 
 ## Quick Start

@@ -1,6 +1,6 @@
 [chain]
 grpc_endpoint = "https://fullnode.mainnet.sui.io"
-event_query_endpoint = "https://rpc.ankr.com/http/sui_graphql"
+event_query_endpoint = "https://graphql.mainnet.sui.io/graphql"
 package_id = "0x1b602d575ddf1ced075f9d2986bfe53cd7d4e59967ec26a0d949009c7b2c9d6c"
 # Keep package_id at the package used for operations. After Sui package upgrades,
 # event_type_package_id should stay on the original package that defined the

@@ -1,6 +1,6 @@
 [chain]
 grpc_endpoint = "https://fullnode.mainnet.sui.io"
-event_query_endpoint = "https://rpc.ankr.com/http/sui_graphql"
+event_query_endpoint = "https://graphql.mainnet.sui.io/graphql"
 package_id = "0x232f984a25ceb8358290a8bae594078deca2d670a80c8d57d291d64a491d7fd5"
 event_type_package_id = "0x1b602d575ddf1ced075f9d2986bfe53cd7d4e59967ec26a0d949009c7b2c9d6c"
 emitting_package_ids = [

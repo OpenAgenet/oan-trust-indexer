@@ -82,7 +82,7 @@ impl Default for IndexerConfig {
         Self {
             chain: ChainConfig {
                 grpc_endpoint: "https://fullnode.mainnet.sui.io".to_string(),
-                event_query_endpoint: Some("https://rpc.ankr.com/http/sui_graphql".to_string()),
+                event_query_endpoint: Some("https://graphql.mainnet.sui.io/graphql".to_string()),
                 package_id: "0x1b602d575ddf1ced075f9d2986bfe53cd7d4e59967ec26a0d949009c7b2c9d6c"
                     .to_string(),
                 event_type_package_id: None,

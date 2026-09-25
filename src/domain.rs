@@ -118,6 +118,7 @@ pub fn action_label(code: u8) -> String {
         42 => "vc_issuer_suspend",
         43 => "vc_issuer_recover",
         44 => "vc_issuer_revoke",
+        51 => "root_did_rotate",
         _ => return format!("unknown_{code}"),
     }
     .to_string()
@@ -355,6 +356,7 @@ mod tests {
             (42, "vc_issuer_suspend"),
             (43, "vc_issuer_recover"),
             (44, "vc_issuer_revoke"),
+            (51, "root_did_rotate"),
         ];
         for (code, label) in expected {
             assert_eq!(action_label(code), label);

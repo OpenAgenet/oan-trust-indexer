@@ -29,6 +29,7 @@ pub struct IndexerStatus {
     pub event_source: Option<String>,
     pub latest_sequence: Option<u64>,
     pub latest_event_digest: Option<String>,
+    pub root_authority_did: Option<String>,
     pub sequence_gap_detected: bool,
     pub digest_gap_detected: bool,
     pub last_sync_at_ms: Option<u64>,
@@ -69,6 +70,7 @@ impl Store {
                 event_source TEXT,
                 latest_sequence INTEGER,
                 latest_event_digest TEXT,
+                root_authority_did TEXT,
                 sequence_gap_detected INTEGER NOT NULL DEFAULT 0,
                 digest_gap_detected INTEGER NOT NULL DEFAULT 0,
                 last_sync_at_ms INTEGER
@@ -150,6 +152,7 @@ impl Store {
         self.add_column_if_missing("indexer_state", "event_cursor_event_seq", "INTEGER")?;
         self.add_column_if_missing("indexer_state", "event_cursor_graphql", "TEXT")?;
         self.add_column_if_missing("indexer_state", "event_source", "TEXT")?;
+        self.add_column_if_missing("indexer_state", "root_authority_did", "TEXT")?;
         Ok(())
     }
 
@@ -170,7 +173,7 @@ impl Store {
             .query_row(
                 "SELECT package_id, bulletin_object_id, last_processed_checkpoint,
                         event_cursor_tx_digest, event_cursor_event_seq, event_cursor_graphql,
-                        event_source, latest_sequence, latest_event_digest,
+                        event_source, latest_sequence, latest_event_digest, root_authority_did,
                         sequence_gap_detected, digest_gap_detected, last_sync_at_ms
                  FROM indexer_state WHERE id = 1",
                 [],
@@ -185,9 +188,10 @@ impl Store {
                         event_source: row.get(6)?,
                         latest_sequence: row.get(7)?,
                         latest_event_digest: row.get(8)?,
-                        sequence_gap_detected: row.get::<_, i64>(9)? != 0,
-                        digest_gap_detected: row.get::<_, i64>(10)? != 0,
-                        last_sync_at_ms: row.get(11)?,
+                        root_authority_did: row.get(9)?,
+                        sequence_gap_detected: row.get::<_, i64>(10)? != 0,
+                        digest_gap_detected: row.get::<_, i64>(11)? != 0,
+                        last_sync_at_ms: row.get(12)?,
                     })
                 },
             )
@@ -263,6 +267,10 @@ impl Store {
                 envelope.checkpoint,
                 envelope.timestamp_ms,
             ],
+        )?;
+        self.conn.execute(
+            "UPDATE indexer_state SET root_authority_did = ?1 WHERE id = 1",
+            params![event.root_authority_did],
         )?;
         Ok(())
     }
@@ -370,6 +378,24 @@ impl Store {
                 .unwrap_or(true)
         {
             self.upsert_subject_state(event)?;
+        }
+
+        if event.event_type == 51
+            && status
+                .latest_sequence
+                .map(|latest| event.sequence > latest)
+                .unwrap_or(true)
+        {
+            if event.subject_did.is_empty() {
+                anyhow::bail!("root DID rotation event has an empty subject_did");
+            }
+            if event.root_authority_did == event.subject_did {
+                anyhow::bail!("root DID rotation event does not change the root DID");
+            }
+            self.conn.execute(
+                "UPDATE indexer_state SET root_authority_did = ?1 WHERE id = 1",
+                params![event.subject_did],
+            )?;
         }
 
         if status
@@ -711,6 +737,10 @@ fn insert_initialization_tx(
             envelope.timestamp_ms,
         ],
     )?;
+    conn.execute(
+        "UPDATE indexer_state SET root_authority_did = ?1 WHERE id = 1",
+        params![event.root_authority_did],
+    )?;
     Ok(())
 }
 
@@ -791,6 +821,24 @@ fn apply_governance_event_tx(
         upsert_subject_state_tx(conn, event)?;
     }
 
+    if event.event_type == 51
+        && status
+            .latest_sequence
+            .map(|latest| event.sequence > latest)
+            .unwrap_or(true)
+    {
+        if event.subject_did.is_empty() {
+            anyhow::bail!("root DID rotation event has an empty subject_did");
+        }
+        if event.root_authority_did == event.subject_did {
+            anyhow::bail!("root DID rotation event does not change the root DID");
+        }
+        conn.execute(
+            "UPDATE indexer_state SET root_authority_did = ?1 WHERE id = 1",
+            params![event.subject_did],
+        )?;
+    }
+
     if status
         .latest_sequence
         .map(|latest| event.sequence > latest)
@@ -808,7 +856,7 @@ fn status_tx(conn: &rusqlite::Connection) -> anyhow::Result<IndexerStatus> {
     conn.query_row(
         "SELECT package_id, bulletin_object_id, last_processed_checkpoint,
                 event_cursor_tx_digest, event_cursor_event_seq, event_cursor_graphql,
-                event_source, latest_sequence, latest_event_digest,
+                event_source, latest_sequence, latest_event_digest, root_authority_did,
                 sequence_gap_detected, digest_gap_detected, last_sync_at_ms
          FROM indexer_state WHERE id = 1",
         [],
@@ -823,9 +871,10 @@ fn status_tx(conn: &rusqlite::Connection) -> anyhow::Result<IndexerStatus> {
                 event_source: row.get(6)?,
                 latest_sequence: row.get(7)?,
                 latest_event_digest: row.get(8)?,
-                sequence_gap_detected: row.get::<_, i64>(9)? != 0,
-                digest_gap_detected: row.get::<_, i64>(10)? != 0,
-                last_sync_at_ms: row.get(11)?,
+                root_authority_did: row.get(9)?,
+                sequence_gap_detected: row.get::<_, i64>(10)? != 0,
+                digest_gap_detected: row.get::<_, i64>(11)? != 0,
+                last_sync_at_ms: row.get(12)?,
             })
         },
     )
@@ -1031,6 +1080,21 @@ mod tests {
             event_digest: digest.to_string(),
             emitted_at_ms: 100,
         }
+    }
+
+    #[test]
+    fn root_did_rotation_updates_current_root_and_is_idempotent() {
+        let store = test_store();
+        let mut rotation = governance_for(1, 51, 0, "did:oan:RootNew", 0, vec![], "", "d1");
+        rotation.root_authority_did = "did:oan:RootOld".to_string();
+        let env = envelope("tx-rotate", 0, 1);
+        store.apply_governance_event(&env, &rotation).unwrap();
+        assert_eq!(
+            store.status().unwrap().root_authority_did.as_deref(),
+            Some("did:oan:RootNew")
+        );
+        store.apply_governance_event(&env, &rotation).unwrap();
+        assert_eq!(store.governance_events(10).unwrap().len(), 1);
     }
 
     #[test]

@@ -14,6 +14,9 @@ use crate::domain::{
 };
 use crate::event_source::EventCursor;
 
+const ACTION_ROOT_DID_ROTATE: u8 = 51;
+const ZERO_ADDRESS: &str = "0x0000000000000000000000000000000000000000000000000000000000000000";
+
 pub struct Store {
     conn: Connection,
 }
@@ -380,18 +383,13 @@ impl Store {
             self.upsert_subject_state(event)?;
         }
 
-        if event.event_type == 51
+        if event.event_type == ACTION_ROOT_DID_ROTATE
             && status
                 .latest_sequence
                 .map(|latest| event.sequence > latest)
                 .unwrap_or(true)
         {
-            if event.subject_did.is_empty() {
-                anyhow::bail!("root DID rotation event has an empty subject_did");
-            }
-            if event.root_authority_did == event.subject_did {
-                anyhow::bail!("root DID rotation event does not change the root DID");
-            }
+            validate_root_did_rotation_event(event)?;
             self.conn.execute(
                 "UPDATE indexer_state SET root_authority_did = ?1 WHERE id = 1",
                 params![event.subject_did],
@@ -821,18 +819,13 @@ fn apply_governance_event_tx(
         upsert_subject_state_tx(conn, event)?;
     }
 
-    if event.event_type == 51
+    if event.event_type == ACTION_ROOT_DID_ROTATE
         && status
             .latest_sequence
             .map(|latest| event.sequence > latest)
             .unwrap_or(true)
     {
-        if event.subject_did.is_empty() {
-            anyhow::bail!("root DID rotation event has an empty subject_did");
-        }
-        if event.root_authority_did == event.subject_did {
-            anyhow::bail!("root DID rotation event does not change the root DID");
-        }
+        validate_root_did_rotation_event(event)?;
         conn.execute(
             "UPDATE indexer_state SET root_authority_did = ?1 WHERE id = 1",
             params![event.subject_did],
@@ -999,6 +992,39 @@ pub fn status_code_from_label(label: &str) -> Option<u8> {
     }
 }
 
+fn validate_root_did_rotation_event(event: &GovernanceExecutionEvent) -> anyhow::Result<()> {
+    if event.subject_did.is_empty() {
+        anyhow::bail!("root DID rotation event has an empty subject_did");
+    }
+    if event.root_authority_did == event.subject_did {
+        anyhow::bail!("root DID rotation event does not change the root DID");
+    }
+    if event.subject_type != SubjectType::None.code() {
+        anyhow::bail!("root DID rotation event has invalid subject_type");
+    }
+    if event.subject_status != SubjectStatus::None.code() {
+        anyhow::bail!("root DID rotation event has invalid subject_status");
+    }
+    if !event.authorized_domains.is_empty() {
+        anyhow::bail!("root DID rotation event must not carry authorized_domains");
+    }
+    if event.effective_from_ms != 0 || event.expires_at_ms != 0 {
+        anyhow::bail!("root DID rotation event must not carry subject timing");
+    }
+    if normalize_address(&event.target_address) != ZERO_ADDRESS {
+        anyhow::bail!("root DID rotation event must use zero target_address");
+    }
+    Ok(())
+}
+
+fn normalize_address(value: &str) -> String {
+    let raw = value
+        .strip_prefix("0x")
+        .unwrap_or(value)
+        .to_ascii_lowercase();
+    format!("0x{raw:0>64}")
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1087,6 +1113,8 @@ mod tests {
         let store = test_store();
         let mut rotation = governance_for(1, 51, 0, "did:oan:RootNew", 0, vec![], "", "d1");
         rotation.root_authority_did = "did:oan:RootOld".to_string();
+        rotation.target_address = "0x0".to_string();
+        rotation.effective_from_ms = 0;
         let env = envelope("tx-rotate", 0, 1);
         store.apply_governance_event(&env, &rotation).unwrap();
         assert_eq!(
@@ -1095,6 +1123,19 @@ mod tests {
         );
         store.apply_governance_event(&env, &rotation).unwrap();
         assert_eq!(store.governance_events(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn root_did_rotation_rejects_invalid_event_shape() {
+        let store = test_store();
+        let mut rotation = governance_for(1, 51, 0, "did:oan:RootNew", 0, vec![], "", "d1");
+        rotation.root_authority_did = "did:oan:RootOld".to_string();
+        rotation.target_address = "0xabc".to_string();
+        rotation.effective_from_ms = 0;
+        let err = store
+            .apply_governance_event(&envelope("tx-rotate", 0, 1), &rotation)
+            .unwrap_err();
+        assert!(err.to_string().contains("zero target_address"));
     }
 
     #[test]

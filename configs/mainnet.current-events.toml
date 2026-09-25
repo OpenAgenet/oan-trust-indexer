@@ -1,20 +1,20 @@
 [chain]
 grpc_endpoint = "https://fullnode.mainnet.sui.io"
 event_query_endpoint = "https://graphql.mainnet.sui.io/graphql"
-package_id = "0x232f984a25ceb8358290a8bae594078deca2d670a80c8d57d291d64a491d7fd5"
-event_type_package_id = "0x1b602d575ddf1ced075f9d2986bfe53cd7d4e59967ec26a0d949009c7b2c9d6c"
+package_id = "0x81ad8f5410ed889dd406d5918c6b8b2ff67284e6a345c76ab15b41144c2a5615"
+event_type_package_id = "0x81ad8f5410ed889dd406d5918c6b8b2ff67284e6a345c76ab15b41144c2a5615"
 emitting_package_ids = [
-  "0x1b602d575ddf1ced075f9d2986bfe53cd7d4e59967ec26a0d949009c7b2c9d6c",
-  "0x2fd18248c0cd42f371409eb1003176dc0d5744cccfdf2e49e5224b4249a5ffb4",
-  "0x232f984a25ceb8358290a8bae594078deca2d670a80c8d57d291d64a491d7fd5",
+  "0x81ad8f5410ed889dd406d5918c6b8b2ff67284e6a345c76ab15b41144c2a5615",
+  "0x835a479a8ff7ace5b514874dac312c0b8c7818b01d4dea644457e35d74bb034c",
+  "0xf3168cc7de89d1936ca9a281909b945bfea2577c8fbd40d73b5a6bfe67e4f4d2",
 ]
-bulletin_object_id = "0xb900fb0dc1ebd58fbc4d0c697d644c861578ed948e26638836e338de0d1a3b46"
+bulletin_object_id = "0x3e2daf42f367b2f0becfcab81a904c11f98902e349496f83ad72d0a0b194d837"
 request_timeout_ms = 15000
 checkpoint_batch_size = 5
-start_checkpoint = 292431637
+start_checkpoint = 326708490
 
 [database]
-path = "data/mainnet-current-events.sqlite"
+path = "data/mainnet-profile-v2-current-events.sqlite"
 
 [server]
 listen_addr = "127.0.0.1:8088"

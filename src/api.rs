@@ -357,9 +357,9 @@ mod tests {
                     1,
                     21,
                     SubjectType::Registrar.code(),
-                    "did:oan:INRG:active",
+                    "did:oan:2Xr85:Edi352G96M7kgMB84enoEG2mj8AsDm3u",
                     SubjectStatus::Active.code(),
-                    vec![],
+                    vec!["technology".to_string()],
                     "",
                     "d1",
                 ),
@@ -372,9 +372,9 @@ mod tests {
                     2,
                     31,
                     SubjectType::Discovery.code(),
-                    "did:oan:INDS:active",
+                    "did:oan:2Xr85:HFmAwgn99Lf6jDhHfzfainfDSMKbzigY",
                     SubjectStatus::Active.code(),
-                    vec!["openagenet.local".to_string()],
+                    vec!["*".to_string()],
                     "d1",
                     "d2",
                 ),
@@ -464,16 +464,15 @@ mod tests {
         assert_eq!(registrars["subjects"].as_array().unwrap().len(), 1);
         assert_eq!(
             registrars["subjects"][0]["subject_did"],
-            "did:oan:INRG:active"
+            "did:oan:2Xr85:Edi352G96M7kgMB84enoEG2mj8AsDm3u"
         );
 
-        let (status, discoveries) =
-            get_json(app, "/v1/discoveries?status=active&domain=openagenet.local").await;
+        let (status, discoveries) = get_json(app, "/v1/discoveries?status=active&domain=*").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(discoveries["subjects"].as_array().unwrap().len(), 1);
         assert_eq!(
             discoveries["subjects"][0]["subject_did"],
-            "did:oan:INDS:active"
+            "did:oan:2Xr85:HFmAwgn99Lf6jDhHfzfainfDSMKbzigY"
         );
     }
 
@@ -507,7 +506,7 @@ mod tests {
         let app = test_app();
         let (status, active) = get_json(
             app.clone(),
-            "/v1/subjects/1/did:oan:INRG:active/governance-active",
+            "/v1/subjects/1/did%3Aoan%3A2Xr85%3AEdi352G96M7kgMB84enoEG2mj8AsDm3u/governance-active",
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -515,8 +514,11 @@ mod tests {
         assert_eq!(active["authorized"], true);
         assert_eq!(active["scope"], "chain_governance_state_only");
 
-        let (status, revoked) =
-            get_json(app, "/v1/subjects/1/did:oan:INRG:revoked/governance-active").await;
+        let (status, revoked) = get_json(
+            app,
+            "/v1/subjects/1/did%3Aoan%3AINRG%3Arevoked/governance-active",
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(revoked["governance_active"], false);
         assert_eq!(revoked["reason"], "revoked");

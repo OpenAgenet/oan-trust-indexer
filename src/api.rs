@@ -224,6 +224,20 @@ async fn credential_status(
             })));
         }
     }
+    if query.credential_id.is_some() {
+        return Ok(Json(json!({
+            "status": "unknown",
+            "reason": "credential_id_binding_unavailable",
+            "credential_id": query.credential_id,
+            "subject_did": subject.subject_did,
+            "subject_type": subject.subject_type,
+            "metadata_hash": subject.metadata_hash,
+            "sequence": subject.last_sequence,
+            "event_digest": subject.last_event_digest,
+            "policy_hash": subject.policy_hash,
+            "updated_at_ms": subject.updated_at_ms,
+        })));
+    }
     let decision = is_subject_authorized(Some(&subject), now_ms());
     Ok(Json(json!({
         "status": if decision.authorized { "active" } else { subject.status_label.as_str() },
@@ -602,15 +616,24 @@ mod tests {
         let app = test_app();
         let (status, active) = get_json(
             app.clone(),
-            "/v1/credential-status?subject_type=1&subject_did=did%3Aoan%3A2Xr85%3AEdi352G96M7kgMB84enoEG2mj8AsDm3u&credential_id=urn%3Aoan%3Avc%3A1&did_document_hash=metadata",
+            "/v1/credential-status?subject_type=1&subject_did=did%3Aoan%3A2Xr85%3AEdi352G96M7kgMB84enoEG2mj8AsDm3u&did_document_hash=metadata",
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(active["status"], "active");
-        assert_eq!(active["credential_id"], "urn:oan:vc:1");
         assert_eq!(active["metadata_hash"], "metadata");
         assert_eq!(active["sequence"], 1);
         assert_eq!(active["event_digest"], "d1");
+
+        let (status, unbound) = get_json(
+            app.clone(),
+            "/v1/credential-status?subject_type=1&subject_did=did%3Aoan%3A2Xr85%3AEdi352G96M7kgMB84enoEG2mj8AsDm3u&credential_id=urn%3Aoan%3Avc%3A1&did_document_hash=metadata",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(unbound["status"], "unknown");
+        assert_eq!(unbound["reason"], "credential_id_binding_unavailable");
+        assert_eq!(unbound["credential_id"], "urn:oan:vc:1");
 
         let (status, mismatch) = get_json(
             app.clone(),

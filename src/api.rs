@@ -36,6 +36,14 @@ struct EventsQuery {
     limit: Option<u64>,
 }
 
+#[derive(Debug, Deserialize)]
+struct CredentialStatusQuery {
+    subject_type: u8,
+    subject_did: String,
+    credential_id: Option<String>,
+    did_document_hash: Option<String>,
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
@@ -55,6 +63,7 @@ pub fn router(state: AppState) -> Router {
             "/v1/subjects/{subject_type}/{subject_did}/governance-active",
             get(governance_active),
         )
+        .route("/v1/credential-status", get(credential_status))
         .route("/v1/events", get(events))
         .route("/v1/raw-events", get(raw_events))
         .route("/v1/admin/sync-once", post(sync_once))
@@ -184,6 +193,53 @@ async fn governance_active(
     subject_governance_decision(state, subject_type, subject_did).await
 }
 
+async fn credential_status(
+    State(state): State<AppState>,
+    Query(query): Query<CredentialStatusQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let store = state.store.lock().await;
+    let subject = store
+        .subject(query.subject_type, &query.subject_did)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let Some(subject) = subject else {
+        return Ok(Json(json!({
+            "status": "unknown",
+            "reason": "not_found",
+            "credential_id": query.credential_id,
+            "subject_did": query.subject_did,
+            "subject_type": query.subject_type,
+        })));
+    };
+    if let Some(expected_hash) = query.did_document_hash.as_deref() {
+        if !subject.metadata_hash.is_empty() && subject.metadata_hash != expected_hash {
+            return Ok(Json(json!({
+                "status": "unknown",
+                "reason": "binding_hash_mismatch",
+                "credential_id": query.credential_id,
+                "subject_did": subject.subject_did,
+                "subject_type": subject.subject_type,
+                "sequence": subject.last_sequence,
+                "event_digest": subject.last_event_digest,
+                "updated_at_ms": subject.updated_at_ms,
+            })));
+        }
+    }
+    let decision = is_subject_authorized(Some(&subject), now_ms());
+    Ok(Json(json!({
+        "status": if decision.authorized { "active" } else { subject.status_label.as_str() },
+        "reason": decision.reason,
+        "credential_id": query.credential_id,
+        "subject_did": subject.subject_did,
+        "subject_type": subject.subject_type,
+        "subject_type_label": subject.subject_type_label,
+        "metadata_hash": subject.metadata_hash,
+        "sequence": subject.last_sequence,
+        "event_digest": subject.last_event_digest,
+        "policy_hash": subject.policy_hash,
+        "updated_at_ms": subject.updated_at_ms,
+    })))
+}
+
 async fn subject_governance_decision(
     state: AppState,
     subject_type: u8,
@@ -209,6 +265,11 @@ async fn subject_governance_decision(
         "status": decision.status,
         "effective_from_ms": decision.effective_from_ms,
         "expires_at_ms": decision.expires_at_ms,
+        "metadata_hash": subject.as_ref().map(|value| value.metadata_hash.clone()),
+        "sequence": subject.as_ref().map(|value| value.last_sequence),
+        "event_digest": subject.as_ref().map(|value| value.last_event_digest.clone()),
+        "policy_hash": subject.as_ref().map(|value| value.policy_hash.clone()),
+        "updated_at_ms": subject.as_ref().map(|value| value.updated_at_ms),
         "scope": "chain_governance_state_only",
         "note": "This decision does not verify Root-issued authorization VCs."
     })))
@@ -534,5 +595,39 @@ mod tests {
         assert_eq!(missing["reason"], "not_found");
         assert_eq!(missing["subject_type"], "vc_issuer");
         assert_eq!(missing["subject_did"], "did:oan:INVC:missing");
+    }
+
+    #[tokio::test]
+    async fn api_reports_credential_status_binding_and_unknown_states() {
+        let app = test_app();
+        let (status, active) = get_json(
+            app.clone(),
+            "/v1/credential-status?subject_type=1&subject_did=did%3Aoan%3A2Xr85%3AEdi352G96M7kgMB84enoEG2mj8AsDm3u&credential_id=urn%3Aoan%3Avc%3A1&did_document_hash=metadata",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(active["status"], "active");
+        assert_eq!(active["credential_id"], "urn:oan:vc:1");
+        assert_eq!(active["metadata_hash"], "metadata");
+        assert_eq!(active["sequence"], 1);
+        assert_eq!(active["event_digest"], "d1");
+
+        let (status, mismatch) = get_json(
+            app.clone(),
+            "/v1/credential-status?subject_type=1&subject_did=did%3Aoan%3A2Xr85%3AEdi352G96M7kgMB84enoEG2mj8AsDm3u&did_document_hash=wrong",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(mismatch["status"], "unknown");
+        assert_eq!(mismatch["reason"], "binding_hash_mismatch");
+
+        let (status, missing) = get_json(
+            app,
+            "/v1/credential-status?subject_type=1&subject_did=did%3Aoan%3AINRG%3Amissing",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(missing["status"], "unknown");
+        assert_eq!(missing["reason"], "not_found");
     }
 }

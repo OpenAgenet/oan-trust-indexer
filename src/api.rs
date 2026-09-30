@@ -38,10 +38,19 @@ struct EventsQuery {
 
 #[derive(Debug, Deserialize)]
 struct CredentialStatusQuery {
-    subject_type: u8,
+    subject_type: String,
     subject_did: String,
     credential_id: Option<String>,
     did_document_hash: Option<String>,
+}
+
+fn subject_type_code(value: &str) -> Option<u8> {
+    match value {
+        "registrar" => Some(SubjectType::Registrar.code()),
+        "discovery" => Some(SubjectType::Discovery.code()),
+        "vc_issuer" => Some(SubjectType::VcIssuer.code()),
+        _ => None,
+    }
 }
 
 pub fn router(state: AppState) -> Router {
@@ -197,9 +206,12 @@ async fn credential_status(
     State(state): State<AppState>,
     Query(query): Query<CredentialStatusQuery>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
+    let Some(subject_type) = subject_type_code(&query.subject_type) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
     let store = state.store.lock().await;
     let subject = store
-        .subject(query.subject_type, &query.subject_did)
+        .subject(subject_type, &query.subject_did)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let Some(subject) = subject else {
         return Ok(Json(json!({
@@ -616,7 +628,7 @@ mod tests {
         let app = test_app();
         let (status, active) = get_json(
             app.clone(),
-            "/v1/credential-status?subject_type=1&subject_did=did%3Aoan%3A2Xr85%3AEdi352G96M7kgMB84enoEG2mj8AsDm3u&did_document_hash=metadata",
+            "/v1/credential-status?subject_type=registrar&subject_did=did%3Aoan%3A2Xr85%3AEdi352G96M7kgMB84enoEG2mj8AsDm3u&did_document_hash=metadata",
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -627,7 +639,7 @@ mod tests {
 
         let (status, unbound) = get_json(
             app.clone(),
-            "/v1/credential-status?subject_type=1&subject_did=did%3Aoan%3A2Xr85%3AEdi352G96M7kgMB84enoEG2mj8AsDm3u&credential_id=urn%3Aoan%3Avc%3A1&did_document_hash=metadata",
+            "/v1/credential-status?subject_type=registrar&subject_did=did%3Aoan%3A2Xr85%3AEdi352G96M7kgMB84enoEG2mj8AsDm3u&credential_id=urn%3Aoan%3Avc%3A1&did_document_hash=metadata",
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -637,7 +649,7 @@ mod tests {
 
         let (status, mismatch) = get_json(
             app.clone(),
-            "/v1/credential-status?subject_type=1&subject_did=did%3Aoan%3A2Xr85%3AEdi352G96M7kgMB84enoEG2mj8AsDm3u&did_document_hash=wrong",
+            "/v1/credential-status?subject_type=registrar&subject_did=did%3Aoan%3A2Xr85%3AEdi352G96M7kgMB84enoEG2mj8AsDm3u&did_document_hash=wrong",
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -646,11 +658,26 @@ mod tests {
 
         let (status, missing) = get_json(
             app,
-            "/v1/credential-status?subject_type=1&subject_did=did%3Aoan%3AINRG%3Amissing",
+            "/v1/credential-status?subject_type=registrar&subject_did=did%3Aoan%3AINRG%3Amissing",
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(missing["status"], "unknown");
         assert_eq!(missing["reason"], "not_found");
+    }
+
+    #[tokio::test]
+    async fn credential_status_requires_stable_string_subject_type() {
+        let app = test_app();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/credential-status?subject_type=1&subject_did=did%3Aoan%3AINRG%3Amissing")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 }

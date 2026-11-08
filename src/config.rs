@@ -10,7 +10,10 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IndexerConfig {
+    #[serde(default)]
+    pub runtime: RuntimeConfig,
     pub chain: ChainConfig,
     pub database: DatabaseConfig,
     pub server: ServerConfig,
@@ -18,6 +21,7 @@ pub struct IndexerConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChainConfig {
     pub grpc_endpoint: String,
     pub event_query_endpoint: Option<String>,
@@ -26,7 +30,9 @@ pub struct ChainConfig {
     #[serde(default)]
     pub emitting_package_ids: Vec<String>,
     pub bulletin_object_id: Option<String>,
+    #[serde(default = "default_request_timeout_ms")]
     pub request_timeout_ms: u64,
+    #[serde(default = "default_checkpoint_batch_size")]
     pub checkpoint_batch_size: u64,
     pub start_checkpoint: Option<u64>,
 }
@@ -47,16 +53,19 @@ impl ChainConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DatabaseConfig {
     pub path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     pub listen_addr: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct SyncConfig {
     pub event_source: EventSourceMode,
     pub poll_enabled: bool,
@@ -80,6 +89,7 @@ pub enum EventSourceMode {
 impl Default for IndexerConfig {
     fn default() -> Self {
         Self {
+            runtime: RuntimeConfig::default(),
             chain: ChainConfig {
                 grpc_endpoint: "https://fullnode.mainnet.sui.io".to_string(),
                 event_query_endpoint: Some("https://graphql.mainnet.sui.io/graphql".to_string()),
@@ -91,8 +101,8 @@ impl Default for IndexerConfig {
                     "0xb900fb0dc1ebd58fbc4d0c697d644c861578ed948e26638836e338de0d1a3b46"
                         .to_string(),
                 ),
-                request_timeout_ms: 15_000,
-                checkpoint_batch_size: 5,
+                request_timeout_ms: default_request_timeout_ms(),
+                checkpoint_batch_size: default_checkpoint_batch_size(),
                 start_checkpoint: Some(282_924_561),
             },
             database: DatabaseConfig {
@@ -101,30 +111,25 @@ impl Default for IndexerConfig {
             server: ServerConfig {
                 listen_addr: "127.0.0.1:8088".to_string(),
             },
-            sync: SyncConfig {
-                event_source: EventSourceMode::EventQuery,
-                poll_enabled: true,
-                sync_on_start: true,
-                poll_interval_ms: 10_000,
-                max_pages_per_sync: 2,
-                event_page_size: 50,
-                retry_attempts: 3,
-                retry_base_delay_ms: 500,
-                rate_limit_ms: 100,
-                checkpoint_workers: 4,
-            },
+            sync: SyncConfig::default(),
         }
     }
 }
 
 impl IndexerConfig {
-    pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let content = fs::read_to_string(path)
-            .with_context(|| format!("failed to read config file: {}", path.display()))?;
-        let config: Self = toml::from_str(&content)
-            .with_context(|| format!("failed to parse config file: {}", path.display()))?;
-        config.validate()?;
-        Ok(config)
+    pub fn load_details(path: &Path) -> anyhow::Result<oan_config::Loaded<Self>> {
+        let mut loaded = oan_config::load::<Self>(
+            path,
+            "OAN_INDEXER",
+            FIELDS,
+            &oan_config::environment(),
+            false,
+        )?;
+        loaded.value.validate()?;
+        loaded.value.database.path = oan_config::absolute(Path::new(&loaded.value.database.path))?
+            .to_string_lossy()
+            .into_owned();
+        Ok(loaded)
     }
 
     pub fn write_example(&self, path: &Path) -> anyhow::Result<()> {
@@ -138,6 +143,14 @@ impl IndexerConfig {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        self.runtime.tokio.validate()?;
+        self.server
+            .listen_addr
+            .parse::<std::net::SocketAddr>()
+            .context("invalid server.listen_addr (value hidden)")?;
+        if self.database.path.is_empty() {
+            anyhow::bail!("database.path is required");
+        }
         validate_object_id("package_id", &self.chain.package_id)?;
         if let Some(value) = &self.chain.event_type_package_id {
             validate_object_id("event_type_package_id", value)?;
@@ -176,6 +189,135 @@ impl IndexerConfig {
     }
 }
 
+fn default_request_timeout_ms() -> u64 {
+    15_000
+}
+fn default_checkpoint_batch_size() -> u64 {
+    5
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RuntimeConfig {
+    pub tokio: oan_config::TokioConfig,
+}
+
+impl Default for SyncConfig {
+    fn default() -> Self {
+        Self {
+            event_source: EventSourceMode::EventQuery,
+            poll_enabled: true,
+            sync_on_start: true,
+            poll_interval_ms: 10_000,
+            max_pages_per_sync: 2,
+            event_page_size: 50,
+            retry_attempts: 3,
+            retry_base_delay_ms: 500,
+            rate_limit_ms: 100,
+            checkpoint_workers: 4,
+        }
+    }
+}
+
+const FIELDS: &[oan_config::Field] = &[
+    oan_config::Field {
+        path: "chain.grpc_endpoint",
+        kind: oan_config::Kind::String,
+    },
+    oan_config::Field {
+        path: "chain.event_query_endpoint",
+        kind: oan_config::Kind::String,
+    },
+    oan_config::Field {
+        path: "chain.package_id",
+        kind: oan_config::Kind::String,
+    },
+    oan_config::Field {
+        path: "chain.event_type_package_id",
+        kind: oan_config::Kind::String,
+    },
+    oan_config::Field {
+        path: "chain.emitting_package_ids",
+        kind: oan_config::Kind::List,
+    },
+    oan_config::Field {
+        path: "chain.bulletin_object_id",
+        kind: oan_config::Kind::String,
+    },
+    oan_config::Field {
+        path: "chain.request_timeout_ms",
+        kind: oan_config::Kind::U64,
+    },
+    oan_config::Field {
+        path: "chain.checkpoint_batch_size",
+        kind: oan_config::Kind::U64,
+    },
+    oan_config::Field {
+        path: "chain.start_checkpoint",
+        kind: oan_config::Kind::U64,
+    },
+    oan_config::Field {
+        path: "database.path",
+        kind: oan_config::Kind::String,
+    },
+    oan_config::Field {
+        path: "server.listen_addr",
+        kind: oan_config::Kind::String,
+    },
+    oan_config::Field {
+        path: "sync.event_source",
+        kind: oan_config::Kind::String,
+    },
+    oan_config::Field {
+        path: "sync.poll_enabled",
+        kind: oan_config::Kind::Bool,
+    },
+    oan_config::Field {
+        path: "sync.sync_on_start",
+        kind: oan_config::Kind::Bool,
+    },
+    oan_config::Field {
+        path: "sync.poll_interval_ms",
+        kind: oan_config::Kind::U64,
+    },
+    oan_config::Field {
+        path: "sync.max_pages_per_sync",
+        kind: oan_config::Kind::U64,
+    },
+    oan_config::Field {
+        path: "sync.event_page_size",
+        kind: oan_config::Kind::U64,
+    },
+    oan_config::Field {
+        path: "sync.retry_attempts",
+        kind: oan_config::Kind::U64,
+    },
+    oan_config::Field {
+        path: "sync.retry_base_delay_ms",
+        kind: oan_config::Kind::U64,
+    },
+    oan_config::Field {
+        path: "sync.rate_limit_ms",
+        kind: oan_config::Kind::U64,
+    },
+    oan_config::Field {
+        path: "sync.checkpoint_workers",
+        kind: oan_config::Kind::U64,
+    },
+    oan_config::Field {
+        path: "runtime.tokio.worker_threads",
+        kind: oan_config::Kind::U64,
+    },
+    oan_config::Field {
+        path: "runtime.tokio.thread_stack_size_mib",
+        kind: oan_config::Kind::U64,
+    },
+    oan_config::Field {
+        path: "runtime.tokio.max_blocking_threads",
+        kind: oan_config::Kind::U64,
+    },
+];
+
 fn validate_object_id(name: &str, value: &str) -> anyhow::Result<()> {
     if !value.starts_with("0x")
         || value.len() < 3
@@ -189,6 +331,41 @@ fn validate_object_id(name: &str, value: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configuration_defaults_overrides_and_required_chain_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("indexer.toml");
+        let text = r#"
+[chain]
+grpc_endpoint = "https://example.invalid"
+event_query_endpoint = "https://example.invalid/graphql"
+package_id = "0x123"
+[database]
+path = "existing.sqlite"
+[server]
+listen_addr = "127.0.0.1:8088"
+[sync]
+"#;
+        std::fs::write(&path, text).unwrap();
+        let env = oan_config::Environment::from([(
+            "OAN_INDEXER__SYNC__POLL_INTERVAL_MS".into(),
+            "5000".into(),
+        )]);
+        let loaded =
+            oan_config::load::<IndexerConfig>(&path, "OAN_INDEXER", FIELDS, &env, false).unwrap();
+        loaded.value.validate().unwrap();
+        assert_eq!(loaded.value.sync.poll_interval_ms, 5000);
+        assert_eq!(loaded.value.chain.request_timeout_ms, 15000);
+        assert_eq!(loaded.value.chain.checkpoint_batch_size, 5);
+        assert_eq!(loaded.value.runtime.tokio.thread_stack_size_mib, None);
+        assert_eq!(loaded.value.chain.event_type_package_id(), "0x123");
+        assert!(!directory.path().join("existing.sqlite").exists());
+        std::fs::write(&path, text.replace("package_id = \"0x123\"", "")).unwrap();
+        assert!(
+            oan_config::load::<IndexerConfig>(&path, "OAN_INDEXER", FIELDS, &env, false).is_err()
+        );
+    }
 
     #[test]
     fn default_config_is_valid_for_event_query_mode() {

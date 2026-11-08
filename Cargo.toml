@@ -10,6 +10,7 @@ keywords = ["oan", "trust", "indexer", "sui", "bulletin"]
 categories = ["network-programming", "web-programming"]
 
 [dependencies]
+oan-config = { path = "../oan-protocol-common/crates/oan-config" }
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"

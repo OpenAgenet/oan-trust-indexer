@@ -110,3 +110,33 @@ mode, latest governance sequence, digest-gap flags, and last sync time.
 `sync-once` additionally reports page count, checkpoint count, RPC request
 count, written raw events, decoded projection events, and checkpoint lag when
 the active cursor is checkpoint based.
+
+
+## Typed configuration and offline checks
+
+The service loads one UTF-8 TOML file. Precedence is code defaults, TOML,
+legacy database-pool environment variables (where applicable), then `OAN_INDEXER__...`
+scalar environment overrides. `--config` selects the file; it does not silently
+create one when missing. Unknown fields, duplicate aliases, invalid types and
+invalid runtime capacities are rejected. Configuration changes require restart.
+
+```text
+oan-trust-indexer --config configs/mainnet.example.toml check-config
+oan-trust-indexer --config configs/mainnet.example.toml print-effective-config
+```
+
+These commands run without starting Tokio, opening a database, reading identity
+material, connecting upstream, creating directories or writing runtime state.
+The effective-config command prints redacted JSON plus per-field sources;
+it is for inspection, not a round-trippable deployment file. URLs/endpoints and
+tokens are hidden. Preserve the original protected configuration for deployment.
+
+Existing `init-config`, `sync-once`, `serve`, `-c`/`--config` and
+`OAN_INDEXER_CONFIG` remain supported. For example,
+`OAN_INDEXER__SYNC__POLL_INTERVAL_MS=10000` overrides a scalar setting.
+`[runtime.tokio]` supports optional `worker_threads`, `thread_stack_size_mib`
+and `max_blocking_threads`; absent fields preserve Tokio defaults.
+The SQLite path stays relative to the process working directory (not the TOML).
+No SQLx pool or DID verification runtime is added. `chain.request_timeout_ms`
+continues to apply to event-query HTTP requests, not to the existing gRPC client.
+Contract consistency tests require the sibling `oan-bulletin-contracts` repository.

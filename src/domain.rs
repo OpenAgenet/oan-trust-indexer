@@ -274,9 +274,8 @@ pub fn is_subject_authorized(state: Option<&SubjectState>, now_ms: u64) -> Autho
 mod tests {
     use super::*;
 
-    const BULLETIN_MOVE_SOURCE: &str = include_str!(
-        "../../oan-design-docs/contracts/sui-bulletin/development/move-package/sources/bulletin.move"
-    );
+    const BULLETIN_MOVE_SOURCE: &str =
+        include_str!("../../oan-bulletin-contracts/Sui/move-package/sources/bulletin.move");
 
     fn active_state(effective_from_ms: u64, expires_at_ms: u64) -> SubjectState {
         SubjectState {

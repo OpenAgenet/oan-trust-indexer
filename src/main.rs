@@ -51,10 +51,45 @@ enum Command {
     InitConfig,
     SyncOnce,
     Serve,
+    CheckConfig,
+    PrintEffectiveConfig,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    if matches!(cli.command, Command::InitConfig) {
+        IndexerConfig::default().write_example(&cli.config)?;
+        println!("Wrote {}", cli.config.display());
+        return Ok(());
+    }
+    let loaded = IndexerConfig::load_details(&cli.config)?;
+    if matches!(cli.command, Command::CheckConfig) {
+        println!("Configuration valid");
+        return Ok(());
+    }
+    if matches!(cli.command, Command::PrintEffectiveConfig) {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&oan_config::effective(&loaded.value, &loaded.sources)?)?
+        );
+        return Ok(());
+    }
+    let config = loaded.value;
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    if let Some(v) = config.runtime.tokio.worker_threads {
+        builder.worker_threads(v);
+    }
+    if let Some(v) = config.runtime.tokio.stack_bytes()? {
+        builder.thread_stack_size(v);
+    }
+    if let Some(v) = config.runtime.tokio.max_blocking_threads {
+        builder.max_blocking_threads(v);
+    }
+    builder.build()?.block_on(run(cli, config))
+}
+
+async fn run(cli: Cli, config: IndexerConfig) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             std::env::var("RUST_LOG")
@@ -62,7 +97,6 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let cli = Cli::parse();
     match cli.command {
         Command::InitConfig => {
             let config = IndexerConfig::default();
@@ -71,18 +105,19 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::SyncOnce => {
-            let config = IndexerConfig::load(&cli.config)?;
             let service = build_sync_service(&config)?;
             let summary = service.sync_once().await?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
             Ok(())
         }
-        Command::Serve => serve(cli.config).await,
+        Command::Serve => serve_config(config).await,
+        Command::CheckConfig | Command::PrintEffectiveConfig => {
+            unreachable!("handled before runtime")
+        }
     }
 }
 
-async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
-    let config = IndexerConfig::load(&config_path)?;
+async fn serve_config(config: IndexerConfig) -> anyhow::Result<()> {
     let listen_addr: SocketAddr = config
         .server
         .listen_addr

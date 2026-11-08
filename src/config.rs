@@ -144,6 +144,7 @@ impl IndexerConfig {
 
     pub fn validate(&self) -> anyhow::Result<()> {
         self.runtime.tokio.validate()?;
+        oan_config::validate_http_endpoint("chain.grpc_endpoint", &self.chain.grpc_endpoint)?;
         self.server
             .listen_addr
             .parse::<std::net::SocketAddr>()
@@ -184,6 +185,15 @@ impl IndexerConfig {
             anyhow::bail!(
                 "chain.event_query_endpoint is required when sync.event_source = event_query"
             );
+        }
+        if self.sync.event_source == EventSourceMode::EventQuery {
+            oan_config::validate_http_endpoint(
+                "chain.event_query_endpoint",
+                self.chain
+                    .event_query_endpoint
+                    .as_deref()
+                    .unwrap_or_default(),
+            )?;
         }
         Ok(())
     }
@@ -370,6 +380,48 @@ listen_addr = "127.0.0.1:8088"
     #[test]
     fn default_config_is_valid_for_event_query_mode() {
         IndexerConfig::default().validate().unwrap();
+    }
+
+    #[test]
+    fn endpoint_validation_is_offline_redacted_and_mode_specific() {
+        let mut config = IndexerConfig::default();
+        config.chain.grpc_endpoint = "private-secret".into();
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("chain.grpc_endpoint"));
+        assert!(!error.contains("private-secret"));
+        config.chain.grpc_endpoint = "http://127.0.0.1:1".into();
+        config.chain.event_query_endpoint = Some("private-secret".into());
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("chain.event_query_endpoint"));
+        assert!(!error.contains("private-secret"));
+        config.sync.event_source = EventSourceMode::CheckpointAudit;
+        config.validate().unwrap();
+        config.chain.start_checkpoint = Some(0);
+        config.sync.rate_limit_ms = 0;
+        config.sync.poll_enabled = false;
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn all_serialized_fields_have_a_schema_entry() {
+        fn walk(value: &serde_json::Value, prefix: &str) {
+            if let Some(map) = value.as_object() {
+                for (name, value) in map {
+                    let path = if prefix.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{prefix}.{name}")
+                    };
+                    walk(value, &path);
+                }
+            } else {
+                assert!(
+                    FIELDS.iter().any(|field| field.path == prefix),
+                    "missing schema: {prefix}"
+                );
+            }
+        }
+        walk(&serde_json::to_value(IndexerConfig::default()).unwrap(), "");
     }
 
     #[test]

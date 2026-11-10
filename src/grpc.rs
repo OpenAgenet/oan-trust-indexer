@@ -18,7 +18,9 @@ pub struct SuiGrpcClient {
 
 #[derive(Debug, Clone)]
 pub struct ServiceInfo {
+    #[allow(dead_code)]
     pub chain_id: Option<String>,
+    #[allow(dead_code)]
     pub chain: Option<String>,
     pub checkpoint_height: Option<u64>,
 }

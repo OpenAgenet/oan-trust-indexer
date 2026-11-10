@@ -137,10 +137,10 @@ query OanBulletinEvents($first: Int!, $after: String, $eventType: String!) {
             bail!("Sui event query returned HTTP {}", response.status());
         }
         let body: GraphQlResponse = response.json().await?;
-        if let Some(errors) = &body.errors {
-            if !errors.is_empty() {
-                bail!("Sui event query returned GraphQL errors: {errors:?}");
-            }
+        if let Some(errors) = &body.errors
+            && !errors.is_empty()
+        {
+            bail!("Sui event query returned GraphQL errors: {errors:?}");
         }
         body.data
             .and_then(|data| data.events)

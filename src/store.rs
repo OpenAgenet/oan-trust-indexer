@@ -46,10 +46,10 @@ impl Store {
     }
 
     pub fn open(path: &str) -> anyhow::Result<Self> {
-        if let Some(parent) = Path::new(path).parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = Path::new(path).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
         }
         let conn =
             Connection::open(path).with_context(|| format!("failed to open sqlite db: {path}"))?;
@@ -201,6 +201,7 @@ impl Store {
             .map_err(Into::into)
     }
 
+    #[allow(dead_code)]
     pub fn last_processed_checkpoint(&self) -> anyhow::Result<Option<u64>> {
         Ok(self
             .conn
@@ -230,6 +231,7 @@ impl Store {
         Ok(cursor.filter(|cursor| !cursor.is_empty()))
     }
 
+    #[allow(dead_code)]
     pub fn insert_raw_event(&self, event: &SuiEventEnvelope) -> anyhow::Result<bool> {
         let changed = self.conn.execute(
             "INSERT OR IGNORE INTO raw_events
@@ -248,6 +250,7 @@ impl Store {
         Ok(changed > 0)
     }
 
+    #[allow(dead_code)]
     pub fn insert_initialization(
         &self,
         envelope: &SuiEventEnvelope,
@@ -305,6 +308,7 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    #[allow(dead_code)]
     pub fn apply_governance_event(
         &self,
         envelope: &SuiEventEnvelope,
@@ -409,6 +413,7 @@ impl Store {
         Ok(())
     }
 
+    #[allow(dead_code)]
     fn governance_event_digest(&self, sequence: u64) -> anyhow::Result<Option<String>> {
         self.conn
             .query_row(
@@ -420,6 +425,7 @@ impl Store {
             .map_err(Into::into)
     }
 
+    #[allow(dead_code)]
     pub fn mark_checkpoint_synced(&self, checkpoint: u64, now_ms: u64) -> anyhow::Result<()> {
         self.conn.execute(
             "UPDATE indexer_state SET last_processed_checkpoint = ?1, last_sync_at_ms = ?2 WHERE id = 1",
@@ -428,6 +434,7 @@ impl Store {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_event_page(
         &mut self,
         source: &str,
@@ -607,6 +614,7 @@ impl Store {
         })
     }
 
+    #[allow(dead_code)]
     fn upsert_subject_state(&self, event: &GovernanceExecutionEvent) -> anyhow::Result<()> {
         self.conn.execute(
             "INSERT INTO subject_states
@@ -646,6 +654,7 @@ impl Store {
         Ok(())
     }
 
+    #[allow(dead_code)]
     fn mark_sequence_gap(&self) -> anyhow::Result<()> {
         self.conn.execute(
             "UPDATE indexer_state SET sequence_gap_detected = 1 WHERE id = 1",
@@ -654,6 +663,7 @@ impl Store {
         Ok(())
     }
 
+    #[allow(dead_code)]
     fn mark_digest_gap(&self) -> anyhow::Result<()> {
         self.conn.execute(
             "UPDATE indexer_state SET digest_gap_detected = 1 WHERE id = 1",
@@ -1074,6 +1084,7 @@ mod tests {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn governance_for(
         sequence: u64,
         event_type: u8,
@@ -1274,7 +1285,6 @@ mod tests {
     fn projects_all_current_governance_event_types_without_spurious_subjects() {
         let store = test_store();
         let mut previous = String::new();
-        let mut sequence = 1_u64;
         let cases = [
             (1, SubjectType::None.code(), "", SubjectStatus::None.code()),
             (2, SubjectType::None.code(), "", SubjectStatus::None.code()),
@@ -1371,7 +1381,10 @@ mod tests {
             ),
         ];
 
-        for (event_type, subject_type, subject_did, subject_status) in cases {
+        for (offset, (event_type, subject_type, subject_did, subject_status)) in
+            cases.iter().copied().enumerate()
+        {
+            let sequence = offset as u64 + 1;
             let digest = format!("digest-{sequence}");
             let domains = if event_type == 25 || event_type == 32 {
                 vec!["domain-a".to_string(), "domain-b".to_string()]
@@ -1394,7 +1407,6 @@ mod tests {
                 )
                 .unwrap();
             previous = digest;
-            sequence += 1;
         }
 
         let summary = store.summary().unwrap();

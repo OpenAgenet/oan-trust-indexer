@@ -222,19 +222,20 @@ async fn credential_status(
             "subject_type": query.subject_type,
         })));
     };
-    if let Some(expected_hash) = query.did_document_hash.as_deref() {
-        if !subject.metadata_hash.is_empty() && subject.metadata_hash != expected_hash {
-            return Ok(Json(json!({
-                "status": "unknown",
-                "reason": "binding_hash_mismatch",
-                "credential_id": query.credential_id,
-                "subject_did": subject.subject_did,
-                "subject_type": subject.subject_type,
-                "sequence": subject.last_sequence,
-                "event_digest": subject.last_event_digest,
-                "updated_at_ms": subject.updated_at_ms,
-            })));
-        }
+    if let Some(expected_hash) = query.did_document_hash.as_deref()
+        && !subject.metadata_hash.is_empty()
+        && subject.metadata_hash != expected_hash
+    {
+        return Ok(Json(json!({
+            "status": "unknown",
+            "reason": "binding_hash_mismatch",
+            "credential_id": query.credential_id,
+            "subject_did": subject.subject_did,
+            "subject_type": subject.subject_type,
+            "sequence": subject.last_sequence,
+            "event_digest": subject.last_event_digest,
+            "updated_at_ms": subject.updated_at_ms,
+        })));
     }
     if query.credential_id.is_some() {
         return Ok(Json(json!({
@@ -397,6 +398,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn governance(
         sequence: u64,
         event_type: u8,

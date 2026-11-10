@@ -133,10 +133,10 @@ impl IndexerConfig {
     }
 
     pub fn write_example(&self, path: &Path) -> anyhow::Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
         }
         fs::write(path, toml::to_string_pretty(self)?)?;
         Ok(())

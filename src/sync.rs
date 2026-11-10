@@ -142,14 +142,14 @@ impl SyncService {
         let mut governance_events = Vec::new();
         for envelope in &page.events {
             if envelope.event_type.ends_with(EVENT_BULLETIN_INITIALIZED) {
-                let event = decode_initialized_event(&envelope)?;
+                let event = decode_initialized_event(envelope)?;
                 initializations.push((envelope.clone(), event));
             } else if envelope.event_type.ends_with(EVENT_GOVERNANCE_EXECUTION) {
-                let event = decode_governance_event(&envelope)?;
+                let event = decode_governance_event(envelope)?;
                 governance_events.push((envelope.clone(), event));
             }
         }
-        governance_events.sort_by(|left, right| left.1.sequence.cmp(&right.1.sequence));
+        governance_events.sort_by_key(|item| item.1.sequence);
         let last_processed_checkpoint = page
             .events
             .iter()

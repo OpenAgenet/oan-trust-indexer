@@ -130,6 +130,8 @@ impl Store {
                 event_digest TEXT NOT NULL,
                 emitted_at_ms INTEGER NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_governance_events_subject_time
+                ON governance_events(subject_type, subject_did, emitted_at_ms DESC, sequence DESC);
 
             CREATE TABLE IF NOT EXISTS subject_states (
                 subject_type INTEGER NOT NULL,
@@ -571,6 +573,56 @@ impl Store {
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Returns the last governance fact for one exact subject that was
+    /// observable no later than `at_ms`. This avoids deriving issuance-time
+    /// authorization from a bounded window of unrelated global events.
+    pub fn governance_event_at(
+        &self,
+        subject_type: u8,
+        subject_did: &str,
+        at_ms: u64,
+    ) -> anyhow::Result<Option<GovernanceExecutionEvent>> {
+        self.conn
+            .query_row(
+                "SELECT event_type, event_label, sequence, root_authority_did, proposal_id,
+                        committee_type, target_address, subject_did, subject_type,
+                        subject_type_label, subject_status, subject_status_label,
+                        authorized_domains_json, effective_from_ms, expires_at_ms, policy_hash,
+                        metadata_hash, previous_event_digest, event_digest, emitted_at_ms
+                 FROM governance_events
+                 WHERE subject_type = ?1 AND subject_did = ?2 AND emitted_at_ms <= ?3
+                 ORDER BY sequence DESC LIMIT 1",
+                params![subject_type, subject_did, at_ms],
+                |row| {
+                    let domains_json: String = row.get(12)?;
+                    Ok(GovernanceExecutionEvent {
+                        event_type: row.get(0)?,
+                        event_label: row.get(1)?,
+                        sequence: row.get(2)?,
+                        root_authority_did: row.get(3)?,
+                        proposal_id: row.get(4)?,
+                        committee_type: row.get(5)?,
+                        target_address: row.get(6)?,
+                        subject_did: row.get(7)?,
+                        subject_type: row.get(8)?,
+                        subject_type_label: row.get(9)?,
+                        subject_status: row.get(10)?,
+                        subject_status_label: row.get(11)?,
+                        authorized_domains: serde_json::from_str(&domains_json).unwrap_or_default(),
+                        effective_from_ms: row.get(13)?,
+                        expires_at_ms: row.get(14)?,
+                        policy_hash: row.get(15)?,
+                        metadata_hash: row.get(16)?,
+                        previous_event_digest: row.get(17)?,
+                        event_digest: row.get(18)?,
+                        emitted_at_ms: row.get(19)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn raw_events(&self, limit: u64) -> anyhow::Result<Vec<RawEventRecord>> {
@@ -1821,5 +1873,49 @@ mod tests {
         assert_eq!(events[0].subject_status_label, "revoked");
         assert_eq!(events[0].sequence, 15);
         assert_eq!(events[3].event_label, "registrar_revoke");
+    }
+
+    #[test]
+    fn historical_subject_query_selects_the_latest_fact_before_the_requested_time() {
+        let store = Store::open_in_memory().unwrap();
+        store.migrate().unwrap();
+        let did = "did:oan:INRG:history";
+        let mut active_event = governance_for(
+            1,
+            21,
+            SubjectType::Registrar.code(),
+            did,
+            SubjectStatus::Active.code(),
+            vec![],
+            "",
+            "history-1",
+        );
+        active_event.emitted_at_ms = 1001;
+        store
+            .apply_governance_event(&envelope("tx-history-1", 0, 1), &active_event)
+            .unwrap();
+        let mut revoked_event = governance_for(
+            2,
+            24,
+            SubjectType::Registrar.code(),
+            did,
+            SubjectStatus::Revoked.code(),
+            vec![],
+            "history-1",
+            "history-2",
+        );
+        revoked_event.emitted_at_ms = 1002;
+        store
+            .apply_governance_event(&envelope("tx-history-2", 0, 2), &revoked_event)
+            .unwrap();
+
+        assert!(store.governance_event_at(1, did, 1000).unwrap().is_none());
+        let active = store.governance_event_at(1, did, 1001).unwrap().unwrap();
+        assert_eq!(active.sequence, 1);
+        assert_eq!(active.subject_status_label, "active");
+        let revoked = store.governance_event_at(1, did, 1002).unwrap().unwrap();
+        assert_eq!(revoked.sequence, 2);
+        assert_eq!(revoked.subject_status_label, "revoked");
+        assert!(store.governance_event_at(3, did, 5000).unwrap().is_none());
     }
 }

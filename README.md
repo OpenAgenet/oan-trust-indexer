@@ -57,6 +57,7 @@ GET  /v1/discoveries
 GET  /v1/vc-issuers
 GET  /v1/subjects/{subject_type}/{subject_did}
 GET  /v1/subjects/{subject_type}/{subject_did}/governance-active
+GET  /v1/subjects/{subject_type}/{subject_did}/governance-at?at_ms={unix_ms}
 GET  /v1/subjects/{subject_type}/{subject_did}/authorized
 GET  /v1/events
 GET  /v1/raw-events
@@ -75,6 +76,13 @@ that needs to decide whether another infrastructure node is fully authorized
 must still verify the Root-issued authorization VC and combine that result with
 the chain governance state. `/authorized` is kept as an alias for existing local
 tools, but it has the same chain-state-only scope.
+
+`/governance-at` returns the latest governance event for one exact subject that
+was observable at or before the requested Unix millisecond timestamp. It is a
+read-only historical projection for issuance-time credential checks and avoids
+inferring one subject's history from a bounded page of unrelated global events.
+The response includes the event sequence, digest, effective window and source;
+callers must still combine it with `/health` freshness and gap information.
 
 ## Configuration
 

@@ -37,6 +37,11 @@ struct EventsQuery {
 }
 
 #[derive(Debug, Deserialize)]
+struct GovernanceAtQuery {
+    at_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
 struct CredentialStatusQuery {
     subject_type: String,
     subject_did: String,
@@ -71,6 +76,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/subjects/{subject_type}/{subject_did}/governance-active",
             get(governance_active),
+        )
+        .route(
+            "/v1/subjects/{subject_type}/{subject_did}/governance-at",
+            get(governance_at),
         )
         .route("/v1/credential-status", get(credential_status))
         .route("/v1/events", get(events))
@@ -200,6 +209,48 @@ async fn governance_active(
     Path((subject_type, subject_did)): Path<(u8, String)>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     subject_governance_decision(state, subject_type, subject_did).await
+}
+
+async fn governance_at(
+    State(state): State<AppState>,
+    Path((subject_type, subject_did)): Path<(u8, String)>,
+    Query(query): Query<GovernanceAtQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if query.at_ms > i64::MAX as u64 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let store = state.store.lock().await;
+    let event = store
+        .governance_event_at(subject_type, &subject_did, query.at_ms)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let Some(event) = event else {
+        return Ok(Json(json!({
+            "authorized": false,
+            "status": "unknown",
+            "reason": "historical_state_not_found",
+            "subject_type_code": subject_type,
+            "subject_did": subject_did,
+            "at_ms": query.at_ms,
+            "source": "governance_events",
+        })));
+    };
+    let authorized = event.subject_status_label == "active"
+        && (event.effective_from_ms == 0 || query.at_ms >= event.effective_from_ms)
+        && (event.expires_at_ms == 0 || query.at_ms < event.expires_at_ms);
+    Ok(Json(json!({
+        "authorized": authorized,
+        "status": event.subject_status_label,
+        "reason": if authorized { "active_at_requested_time" } else { "inactive_at_requested_time" },
+        "subject_type_code": event.subject_type,
+        "subject_did": event.subject_did,
+        "at_ms": query.at_ms,
+        "effective_from_ms": event.effective_from_ms,
+        "expires_at_ms": event.expires_at_ms,
+        "sequence": event.sequence,
+        "event_digest": event.event_digest,
+        "emitted_at_ms": event.emitted_at_ms,
+        "source": "governance_events",
+    })))
 }
 
 async fn credential_status(
@@ -611,6 +662,43 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(revoked["governance_active"], false);
         assert_eq!(revoked["reason"], "revoked");
+    }
+
+    #[tokio::test]
+    async fn api_governance_at_is_subject_scoped_and_time_bounded() {
+        let app = test_app();
+        let (status, active) = get_json(
+            app.clone(),
+            "/v1/subjects/1/did%3Aoan%3A2Xr85%3AEdi352G96M7kgMB84enoEG2mj8AsDm3u/governance-at?at_ms=1001",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(active["authorized"], true);
+        assert_eq!(active["status"], "active");
+        assert_eq!(active["sequence"], 1);
+        assert_eq!(active["event_digest"], "d1");
+        assert_eq!(active["source"], "governance_events");
+
+        let (status, before_first_event) = get_json(
+            app.clone(),
+            "/v1/subjects/1/did%3Aoan%3A2Xr85%3AEdi352G96M7kgMB84enoEG2mj8AsDm3u/governance-at?at_ms=1000",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(before_first_event["authorized"], false);
+        assert_eq!(before_first_event["status"], "unknown");
+        assert_eq!(before_first_event["reason"], "historical_state_not_found");
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/subjects/1/did%3Aoan%3Atest/governance-at?at_ms=18446744073709551615")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

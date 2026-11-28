@@ -575,9 +575,6 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    /// Returns the last governance fact for one exact subject that was
-    /// observable no later than `at_ms`. This avoids deriving issuance-time
-    /// authorization from a bounded window of unrelated global events.
     pub fn governance_event_at(
         &self,
         subject_type: u8,

@@ -1,12 +1,14 @@
 [chain]
 grpc_endpoint = "https://fullnode.mainnet.sui.io"
 event_query_endpoint = "https://graphql.mainnet.sui.io/graphql"
-package_id = "0x81ad8f5410ed889dd406d5918c6b8b2ff67284e6a345c76ab15b41144c2a5615"
+package_id = "0x61ba4bf9392b4cf93b483c222d2626ee586514162e517e15a0479116902027bb"
 event_type_package_id = "0x81ad8f5410ed889dd406d5918c6b8b2ff67284e6a345c76ab15b41144c2a5615"
+revocation_event_type_package_id = "0x61ba4bf9392b4cf93b483c222d2626ee586514162e517e15a0479116902027bb"
 emitting_package_ids = [
   "0x81ad8f5410ed889dd406d5918c6b8b2ff67284e6a345c76ab15b41144c2a5615",
   "0x835a479a8ff7ace5b514874dac312c0b8c7818b01d4dea644457e35d74bb034c",
   "0xf3168cc7de89d1936ca9a281909b945bfea2577c8fbd40d73b5a6bfe67e4f4d2",
+  "0x61ba4bf9392b4cf93b483c222d2626ee586514162e517e15a0479116902027bb",
 ]
 bulletin_object_id = "0x3e2daf42f367b2f0becfcab81a904c11f98902e349496f83ad72d0a0b194d837"
 request_timeout_ms = 15000

@@ -53,23 +53,7 @@ impl SuiGrpcClient {
     ) -> anyhow::Result<Vec<SuiEventEnvelope>> {
         let mut client = self.client.clone().ledger_client();
         let mut request = GetCheckpointRequest::by_sequence_number(checkpoint);
-        request.read_mask = Some(FieldMask::from_paths([
-            "sequence_number",
-            "digest",
-            "transactions.digest",
-            "transactions.transaction.sender",
-            "transactions.events.events.package_id",
-            "transactions.events.events.module",
-            "transactions.events.events.sender",
-            "transactions.events.events.event_type",
-            "transactions.events.events.json",
-            "transactions.checkpoint",
-            "transactions.timestamp",
-            "objects.object_id",
-            "objects.object_type",
-            "objects.previous_transaction",
-            "objects.json",
-        ]));
+        request.read_mask = Some(checkpoint_read_mask());
         let response = client.get_checkpoint(request).await?;
         let checkpoint = response
             .into_inner()
@@ -155,15 +139,7 @@ impl SuiGrpcClient {
         let mut client = self.client.clone().ledger_client();
         let mut request = GetTransactionRequest::default();
         request.digest = Some(tx_digest.to_string());
-        request.read_mask = Some(FieldMask::from_paths([
-            "digest",
-            "transaction.sender",
-            "checkpoint",
-            "objects.object_id",
-            "objects.object_type",
-            "objects.previous_transaction",
-            "objects.json",
-        ]));
+        request.read_mask = Some(transaction_read_mask());
         let transaction = client
             .get_transaction(request)
             .await?
@@ -211,6 +187,38 @@ impl SuiGrpcClient {
             .and_then(|index| u64::try_from(index).ok())
             .context("transaction missing from its confirmed checkpoint")
     }
+}
+
+fn checkpoint_read_mask() -> FieldMask {
+    FieldMask::from_paths([
+        "sequence_number",
+        "digest",
+        "transactions.digest",
+        "transactions.transaction.sender",
+        "transactions.events.events.package_id",
+        "transactions.events.events.module",
+        "transactions.events.events.sender",
+        "transactions.events.events.event_type",
+        "transactions.events.events.json",
+        "transactions.checkpoint",
+        "transactions.timestamp",
+        "objects.objects.object_id",
+        "objects.objects.object_type",
+        "objects.objects.previous_transaction",
+        "objects.objects.json",
+    ])
+}
+
+fn transaction_read_mask() -> FieldMask {
+    FieldMask::from_paths([
+        "digest",
+        "transaction.sender",
+        "checkpoint",
+        "objects.objects.object_id",
+        "objects.objects.object_type",
+        "objects.objects.previous_transaction",
+        "objects.objects.json",
+    ])
 }
 
 fn object_change_json(object: &sui_rpc::proto::sui::rpc::v2::Object) -> anyhow::Result<Value> {
@@ -294,5 +302,24 @@ fn parse_u64_value(value: &Value) -> Option<u64> {
             .or_else(|| number.as_f64().map(|v| v as u64)),
         Value::String(text) => text.parse::<u64>().ok(),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sui_rpc::proto::sui::rpc::v2::{Checkpoint, ExecutedTransaction};
+
+    use super::*;
+
+    #[test]
+    fn checkpoint_read_mask_matches_sui_grpc_schema() {
+        checkpoint_read_mask().validate::<Checkpoint>().unwrap();
+    }
+
+    #[test]
+    fn transaction_read_mask_matches_sui_grpc_schema() {
+        transaction_read_mask()
+            .validate::<ExecutedTransaction>()
+            .unwrap();
     }
 }

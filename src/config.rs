@@ -27,6 +27,7 @@ pub struct ChainConfig {
     pub event_query_endpoint: Option<String>,
     pub package_id: String,
     pub event_type_package_id: Option<String>,
+    pub revocation_event_type_package_id: Option<String>,
     #[serde(default)]
     pub emitting_package_ids: Vec<String>,
     pub bulletin_object_id: Option<String>,
@@ -40,6 +41,12 @@ pub struct ChainConfig {
 impl ChainConfig {
     pub fn event_type_package_id(&self) -> &str {
         self.event_type_package_id
+            .as_deref()
+            .unwrap_or(&self.package_id)
+    }
+
+    pub fn revocation_event_type_package_id(&self) -> &str {
+        self.revocation_event_type_package_id
             .as_deref()
             .unwrap_or(&self.package_id)
     }
@@ -96,6 +103,7 @@ impl Default for IndexerConfig {
                 package_id: "0x1b602d575ddf1ced075f9d2986bfe53cd7d4e59967ec26a0d949009c7b2c9d6c"
                     .to_string(),
                 event_type_package_id: None,
+                revocation_event_type_package_id: None,
                 emitting_package_ids: Vec::new(),
                 bulletin_object_id: Some(
                     "0xb900fb0dc1ebd58fbc4d0c697d644c861578ed948e26638836e338de0d1a3b46"
@@ -155,6 +163,9 @@ impl IndexerConfig {
         validate_object_id("package_id", &self.chain.package_id)?;
         if let Some(value) = &self.chain.event_type_package_id {
             validate_object_id("event_type_package_id", value)?;
+        }
+        if let Some(value) = &self.chain.revocation_event_type_package_id {
+            validate_object_id("revocation_event_type_package_id", value)?;
         }
         for (index, value) in self.chain.emitting_package_ids.iter().enumerate() {
             validate_object_id(&format!("emitting_package_ids[{index}]"), value)?;
@@ -244,6 +255,10 @@ const FIELDS: &[oan_config::Field] = &[
     },
     oan_config::Field {
         path: "chain.event_type_package_id",
+        kind: oan_config::Kind::String,
+    },
+    oan_config::Field {
+        path: "chain.revocation_event_type_package_id",
         kind: oan_config::Kind::String,
     },
     oan_config::Field {
@@ -432,13 +447,19 @@ listen_addr = "127.0.0.1:8088"
             config.chain.package_id
         );
         assert_eq!(
+            config.chain.revocation_event_type_package_id(),
+            config.chain.package_id
+        );
+        assert_eq!(
             config.chain.emitting_package_ids(),
             vec![config.chain.package_id.clone()]
         );
 
         config.chain.event_type_package_id = Some("0xabc".to_string());
+        config.chain.revocation_event_type_package_id = Some("0x789".to_string());
         config.chain.emitting_package_ids = vec!["0xdef".to_string(), "0x123".to_string()];
         assert_eq!(config.chain.event_type_package_id(), "0xabc");
+        assert_eq!(config.chain.revocation_event_type_package_id(), "0x789");
         assert_eq!(
             config.chain.emitting_package_ids(),
             vec!["0xdef".to_string(), "0x123".to_string()]
@@ -575,6 +596,16 @@ listen_addr = "127.0.0.1:8088"
         );
 
         config.chain.event_type_package_id = None;
+        config.chain.revocation_event_type_package_id = Some("bad".to_string());
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("revocation_event_type_package_id")
+        );
+
+        config.chain.revocation_event_type_package_id = None;
         config.chain.emitting_package_ids = vec!["bad".to_string()];
         assert!(
             config

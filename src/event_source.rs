@@ -85,9 +85,14 @@ impl GraphQlEventSource {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_millis(config.chain.request_timeout_ms))
             .build()?;
-        let package = config
+        let governance_event_package = config
             .chain
             .event_type_package_id()
+            .trim_end_matches("::")
+            .to_string();
+        let revocation_event_package = config
+            .chain
+            .revocation_event_type_package_id()
             .trim_end_matches("::")
             .to_string();
         let emitting_package_ids = config.chain.emitting_package_ids();
@@ -96,9 +101,9 @@ impl GraphQlEventSource {
             client,
             endpoint,
             event_types: vec![
-                format!("{package}::bulletin::{EVENT_BULLETIN_INITIALIZED}"),
-                format!("{package}::bulletin::{EVENT_GOVERNANCE_EXECUTION}"),
-                format!("{package}::bulletin::{EVENT_CREDENTIAL_REVOKED}"),
+                format!("{governance_event_package}::bulletin::{EVENT_BULLETIN_INITIALIZED}"),
+                format!("{governance_event_package}::bulletin::{EVENT_GOVERNANCE_EXECUTION}"),
+                format!("{revocation_event_package}::bulletin::{EVENT_CREDENTIAL_REVOKED}"),
             ],
             emitting_package_ids,
             grpc_client: None,
@@ -585,6 +590,7 @@ mod tests {
         let mut config = IndexerConfig::default();
         config.chain.package_id = "0x222".to_string();
         config.chain.event_type_package_id = Some("0x111".to_string());
+        config.chain.revocation_event_type_package_id = Some("0x222".to_string());
         config.chain.emitting_package_ids = vec!["0x111".to_string(), "0x222".to_string()];
         let source = GraphQlEventSource::new(config).unwrap();
         assert_eq!(
@@ -592,7 +598,7 @@ mod tests {
             &[
                 "0x111::bulletin::BulletinInitializedEvent".to_string(),
                 "0x111::bulletin::GovernanceExecutionEvent".to_string(),
-                "0x111::bulletin::CredentialRevoked".to_string(),
+                "0x222::bulletin::CredentialRevoked".to_string(),
             ]
         );
         assert_eq!(

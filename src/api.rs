@@ -49,6 +49,21 @@ struct CredentialStatusQuery {
     did_document_hash: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct RevocationCheckQuery {
+    issuer_did: String,
+    credential_id_digest: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RevocationEventsQuery {
+    issuer_did: Option<String>,
+    after_checkpoint: Option<u64>,
+    after_transaction_index: Option<u64>,
+    after_event_seq: Option<u64>,
+    limit: Option<u64>,
+}
+
 fn subject_type_code(value: &str) -> Option<u8> {
     match value {
         "registrar" => Some(SubjectType::Registrar.code()),
@@ -82,10 +97,76 @@ pub fn router(state: AppState) -> Router {
             get(governance_at),
         )
         .route("/v1/credential-status", get(credential_status))
+        .route("/v1/revocations/check", get(revocation_check))
+        .route("/v1/revocations/events", get(revocation_events))
         .route("/v1/events", get(events))
         .route("/v1/raw-events", get(raw_events))
         .route("/v1/admin/sync-once", post(sync_once))
         .with_state(state)
+}
+
+async fn revocation_events(
+    State(state): State<AppState>,
+    Query(query): Query<RevocationEventsQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if query.issuer_did.as_deref().is_some_and(|issuer| {
+        issuer.is_empty() || issuer.len() > 256 || !issuer.starts_with("did:oan:")
+    }) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if query.after_transaction_index.is_some() != query.after_event_seq.is_some()
+        || query.after_transaction_index.is_some() && query.after_checkpoint.is_none()
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let after = query.after_checkpoint.map(|checkpoint| {
+        (
+            checkpoint,
+            query.after_transaction_index.unwrap_or(i64::MAX as u64),
+            query.after_event_seq.unwrap_or(i64::MAX as u64),
+        )
+    });
+    let limit = query.limit.unwrap_or(100).clamp(1, 1_000);
+    let store = state.store.lock().await;
+    let records = store
+        .revocation_events(query.issuer_did.as_deref(), after, limit)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({
+        "events": records,
+        "nextCursor": records.last().map(|record| json!({
+            "checkpoint": record.checkpoint,
+            "transactionIndex": record.transaction_index,
+            "eventSeq": record.event_seq,
+        })),
+    })))
+}
+
+async fn revocation_check(
+    State(state): State<AppState>,
+    Query(query): Query<RevocationCheckQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let issuer_did = query.issuer_did.trim();
+    let digest = query
+        .credential_id_digest
+        .trim()
+        .strip_prefix("0x")
+        .unwrap_or(query.credential_id_digest.trim())
+        .to_ascii_lowercase();
+    if issuer_did.is_empty()
+        || issuer_did.len() > 256
+        || !issuer_did.starts_with("did:oan:")
+        || digest.len() != 64
+        || !digest.bytes().all(|value| value.is_ascii_hexdigit())
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let store = state.store.lock().await;
+    let result = store
+        .revocation_check(issuer_did, &digest, now_ms())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(
+        serde_json::to_value(result).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    ))
 }
 
 async fn health(State(state): State<AppState>) -> Result<Json<serde_json::Value>, StatusCode> {
@@ -93,13 +174,17 @@ async fn health(State(state): State<AppState>) -> Result<Json<serde_json::Value>
     let status = store
         .status()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let revocation_streams = store
+        .revocation_health_summary(now_ms())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let healthy = !status.sequence_gap_detected && !status.digest_gap_detected;
     Ok(Json(json!({
         "healthy": healthy,
         "sequence_gap_detected": status.sequence_gap_detected,
         "digest_gap_detected": status.digest_gap_detected,
         "last_processed_checkpoint": status.last_processed_checkpoint,
-        "last_sync_at_ms": status.last_sync_at_ms
+        "last_sync_at_ms": status.last_sync_at_ms,
+        "revocation_streams": revocation_streams
     })))
 }
 
@@ -769,5 +854,74 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn revocation_check_validates_digest_and_reports_not_enabled() {
+        let app = test_app();
+        let (status, body) = get_json(
+            app.clone(),
+            &format!(
+                "/v1/revocations/check?issuer_did={}&credential_id_digest={}",
+                "did%3Aoan%3AINRG%3Atest",
+                "11".repeat(32)
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["enabled"], false);
+        assert_eq!(body["status"], "not_enabled");
+        assert_eq!(body["streamHealth"], "not_enabled");
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/revocations/check?issuer_did=did%3Aoan%3AINRG%3Atest&credential_id_digest=xyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn revocation_event_feed_is_bounded_and_health_is_separate() {
+        let app = test_app();
+        let (status, body) = get_json(
+            app.clone(),
+            "/v1/revocations/events?issuer_did=did%3Aoan%3AINRG%3Atest&limit=5000",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["events"], json!([]));
+        for path in [
+            "/v1/revocations/events?after_checkpoint=10&after_transaction_index=2",
+            "/v1/revocations/events?after_transaction_index=2&after_event_seq=0",
+            "/v1/revocations/events?issuer_did=not-a-did",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        let (status, checkpoint_cursor) = get_json(
+            app.clone(),
+            "/v1/revocations/events?after_checkpoint=10&limit=1",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(checkpoint_cursor["events"], json!([]));
+        let (status, health) = get_json(app, "/health").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(health["revocation_streams"]["issuerCount"], 0);
+        assert_eq!(health["revocation_streams"]["stale"], false);
     }
 }

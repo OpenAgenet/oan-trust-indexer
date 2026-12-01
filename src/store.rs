@@ -6,15 +6,26 @@
 use std::path::Path;
 
 use anyhow::Context;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
 
 use crate::domain::{
-    BulletinInitializedEvent, GovernanceExecutionEvent, RawEventRecord, SubjectState,
-    SubjectStatus, SubjectType, SuiEventEnvelope, TrustSummary,
+    BulletinInitializedEvent, CredentialRevocationRecord, CredentialRevokedEvent,
+    GovernanceExecutionEvent, RawEventRecord, RevocationCheck, RevocationHealthSummary,
+    SubjectState, SubjectStatus, SubjectType, SuiEventEnvelope, TrustSummary,
 };
 use crate::event_source::EventCursor;
 
 const ACTION_ROOT_DID_ROTATE: u8 = 51;
+const ACTION_ROOT_REVOCATION_ADDRESS_SET: u8 = 61;
+const ACTION_ROOT_REVOCATION_ADDRESS_DISABLE: u8 = 62;
+const ACTION_ROOT_ISSUER_STATE_CREATE: u8 = 63;
+const ACTION_ISSUER_ROOT_PROXY: u8 = 71;
+const ACTION_ISSUER_ROOT_OR_ISSUER: u8 = 72;
+const ACTION_ISSUER_DIRECT: u8 = 73;
+const ACTION_ISSUER_REVOCATION_DISABLE: u8 = 74;
 const ZERO_ADDRESS: &str = "0x0000000000000000000000000000000000000000000000000000000000000000";
 
 pub struct Store {
@@ -150,6 +161,65 @@ impl Store {
                 last_event_digest TEXT NOT NULL,
                 PRIMARY KEY (subject_type, subject_did)
             );
+
+            CREATE TABLE IF NOT EXISTS revocation_global_configs (
+                governance_sequence INTEGER PRIMARY KEY,
+                checkpoint INTEGER NOT NULL,
+                transaction_index INTEGER NOT NULL,
+                event_seq INTEGER NOT NULL,
+                root_publish_address TEXT NOT NULL,
+                enabled INTEGER NOT NULL,
+                tx_digest TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS issuer_revocation_states (
+                issuer_state_id TEXT PRIMARY KEY,
+                issuer_did TEXT NOT NULL,
+                issuer_key TEXT NOT NULL,
+                subject_type INTEGER NOT NULL,
+                authorization_version INTEGER NOT NULL,
+                bulletin_id TEXT NOT NULL,
+                enabled INTEGER NOT NULL,
+                publish_mode INTEGER NOT NULL,
+                issuer_publish_address TEXT NOT NULL,
+                config_version INTEGER NOT NULL,
+                last_sequence INTEGER NOT NULL DEFAULT 0,
+                enable_checkpoint INTEGER NOT NULL,
+                last_checkpoint INTEGER NOT NULL,
+                stream_health TEXT NOT NULL DEFAULT 'complete',
+                last_sync_at_ms INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_issuer_revocation_states_did
+                ON issuer_revocation_states(issuer_did, authorization_version);
+
+            CREATE TABLE IF NOT EXISTS revocation_publish_configs (
+                issuer_state_id TEXT NOT NULL,
+                checkpoint INTEGER NOT NULL,
+                transaction_index INTEGER NOT NULL,
+                event_seq INTEGER NOT NULL,
+                config_version INTEGER NOT NULL,
+                enabled INTEGER NOT NULL,
+                publish_mode INTEGER NOT NULL,
+                root_publish_address TEXT NOT NULL,
+                issuer_publish_address TEXT NOT NULL,
+                governance_sequence INTEGER NOT NULL,
+                PRIMARY KEY (issuer_state_id, checkpoint, transaction_index, event_seq)
+            );
+
+            CREATE TABLE IF NOT EXISTS credential_revocations (
+                issuer_state_id TEXT NOT NULL,
+                issuer_sequence INTEGER NOT NULL,
+                issuer_did TEXT NOT NULL,
+                issuer_key TEXT NOT NULL,
+                credential_id_digest TEXT NOT NULL,
+                tx_digest TEXT NOT NULL,
+                event_seq INTEGER NOT NULL,
+                checkpoint INTEGER NOT NULL,
+                transaction_index INTEGER NOT NULL,
+                sender TEXT NOT NULL,
+                timestamp_ms INTEGER,
+                PRIMARY KEY (issuer_state_id, issuer_sequence)
+            );
             "#,
         )?;
         self.add_column_if_missing("bulletin_initializations", "checkpoint", "INTEGER")?;
@@ -158,6 +228,52 @@ impl Store {
         self.add_column_if_missing("indexer_state", "event_cursor_graphql", "TEXT")?;
         self.add_column_if_missing("indexer_state", "event_source", "TEXT")?;
         self.add_column_if_missing("indexer_state", "root_authority_did", "TEXT")?;
+        self.add_column_if_missing("raw_events", "sender", "TEXT")?;
+        self.add_column_if_missing(
+            "revocation_global_configs",
+            "transaction_index",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.add_column_if_missing(
+            "revocation_global_configs",
+            "event_seq",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.add_column_if_missing(
+            "revocation_publish_configs",
+            "transaction_index",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.add_column_if_missing(
+            "revocation_publish_configs",
+            "event_seq",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.add_column_if_missing(
+            "credential_revocations",
+            "issuer_key",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.add_column_if_missing(
+            "credential_revocations",
+            "transaction_index",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.conn.execute(
+            "UPDATE credential_revocations
+             SET issuer_key=(SELECT issuer_key FROM issuer_revocation_states
+                             WHERE issuer_state_id=credential_revocations.issuer_state_id)
+             WHERE issuer_key='' AND EXISTS
+               (SELECT 1 FROM issuer_revocation_states
+                WHERE issuer_state_id=credential_revocations.issuer_state_id)",
+            [],
+        )?;
+        self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_revocation_global_configs_position
+                 ON revocation_global_configs(checkpoint, transaction_index, event_seq);
+             CREATE INDEX IF NOT EXISTS idx_credential_revocations_issuer_key
+                 ON credential_revocations(issuer_key, credential_id_digest);",
+        )?;
         Ok(())
     }
 
@@ -379,7 +495,8 @@ impl Store {
             ],
         )?;
 
-        if event.subject_type != SubjectType::None.code()
+        if projects_subject_state(event.event_type)
+            && event.subject_type != SubjectType::None.code()
             && !event.subject_did.is_empty()
             && self
                 .subject(event.subject_type, &event.subject_did)?
@@ -443,6 +560,7 @@ impl Store {
         events: &[SuiEventEnvelope],
         decoded_initializations: &[(SuiEventEnvelope, BulletinInitializedEvent)],
         decoded_governance_events: &[(SuiEventEnvelope, GovernanceExecutionEvent)],
+        decoded_revocations: &[(SuiEventEnvelope, CredentialRevokedEvent)],
         next_cursor: Option<&EventCursor>,
         last_processed_checkpoint: Option<u64>,
         now_ms: u64,
@@ -456,6 +574,9 @@ impl Store {
         }
         for (envelope, event) in decoded_governance_events {
             apply_governance_event_tx(&tx, envelope, event)?;
+        }
+        for (envelope, event) in decoded_revocations {
+            apply_credential_revoked_tx(&tx, envelope, event, now_ms)?;
         }
         match next_cursor {
             Some(cursor) => {
@@ -491,6 +612,87 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn revocation_check(
+        &self,
+        issuer_did: &str,
+        credential_id_digest: &str,
+        now_ms: u64,
+    ) -> anyhow::Result<RevocationCheck> {
+        revocation_check_tx(&self.conn, issuer_did, credential_id_digest, now_ms)
+    }
+
+    pub fn revocation_events(
+        &self,
+        issuer_did: Option<&str>,
+        after: Option<(u64, u64, u64)>,
+        limit: u64,
+    ) -> anyhow::Result<Vec<CredentialRevocationRecord>> {
+        let mut statement = self.conn.prepare(
+            "SELECT issuer_state_id, issuer_sequence, issuer_did, credential_id_digest,
+                    tx_digest, event_seq, checkpoint, transaction_index, sender, timestamp_ms
+             FROM credential_revocations
+             WHERE (?1 IS NULL OR issuer_did=?1) AND
+               (?2 IS NULL OR checkpoint>?2 OR checkpoint=?2 AND
+                (transaction_index>?3 OR transaction_index=?3 AND event_seq>?4))
+             ORDER BY checkpoint, transaction_index, event_seq LIMIT ?5",
+        )?;
+        let (after_checkpoint, after_transaction_index, after_event_seq) = after
+            .map(|cursor| (Some(cursor.0), Some(cursor.1), Some(cursor.2)))
+            .unwrap_or((None, None, None));
+        let records = statement.query_map(
+            params![
+                issuer_did,
+                after_checkpoint,
+                after_transaction_index,
+                after_event_seq,
+                limit
+            ],
+            |row| {
+                Ok(CredentialRevocationRecord {
+                    issuer_state_id: row.get(0)?,
+                    issuer_sequence: row.get(1)?,
+                    issuer_did: row.get(2)?,
+                    credential_id_digest: row.get(3)?,
+                    transaction_digest: row.get(4)?,
+                    event_seq: row.get(5)?,
+                    checkpoint: row.get(6)?,
+                    transaction_index: row.get(7)?,
+                    sender: row.get(8)?,
+                    timestamp_ms: row.get(9)?,
+                })
+            },
+        )?;
+        records.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn revocation_health_summary(
+        &self,
+        now_ms: u64,
+    ) -> anyhow::Result<RevocationHealthSummary> {
+        let mut statement = self.conn.prepare(
+            "SELECT issuer_did, MAX(CASE WHEN stream_health='gap' THEN 1 ELSE 0 END)
+             FROM issuer_revocation_states GROUP BY issuer_did",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let gap_count = rows.iter().filter(|row| row.1).count() as u64;
+        let issuer_count = rows.len() as u64;
+        let stale = issuer_count > 0
+            && self
+                .status()?
+                .last_sync_at_ms
+                .is_none_or(|last| now_ms.saturating_sub(last) > 60_000);
+        Ok(RevocationHealthSummary {
+            issuer_count,
+            complete_count: issuer_count.saturating_sub(gap_count),
+            gap_count,
+            stale,
+        })
     }
 
     pub fn subjects(
@@ -756,8 +958,8 @@ fn insert_raw_event_tx(
 ) -> anyhow::Result<bool> {
     let changed = conn.execute(
         "INSERT OR IGNORE INTO raw_events
-         (tx_digest, event_seq, checkpoint, package_id, event_type, timestamp_ms, raw_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+         (tx_digest, event_seq, checkpoint, package_id, event_type, timestamp_ms, raw_json, sender)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             event.tx_digest,
             event.event_seq,
@@ -766,6 +968,7 @@ fn insert_raw_event_tx(
             event.event_type,
             event.timestamp_ms,
             serde_json::to_string(&event.raw_json)?,
+            event_sender(event),
         ],
     )?;
     Ok(changed > 0)
@@ -869,7 +1072,8 @@ fn apply_governance_event_tx(
         ],
     )?;
 
-    if event.subject_type != SubjectType::None.code()
+    if projects_subject_state(event.event_type)
+        && event.subject_type != SubjectType::None.code()
         && !event.subject_did.is_empty()
         && subject_tx(conn, event.subject_type, &event.subject_did)?
             .map(|subject| event.sequence > subject.last_sequence)
@@ -877,6 +1081,8 @@ fn apply_governance_event_tx(
     {
         upsert_subject_state_tx(conn, event)?;
     }
+
+    project_revocation_governance_tx(conn, envelope, event)?;
 
     if event.event_type == ACTION_ROOT_DID_ROTATE
         && status
@@ -902,6 +1108,552 @@ fn apply_governance_event_tx(
         )?;
     }
     Ok(())
+}
+
+fn projects_subject_state(event_type: u8) -> bool {
+    !matches!(
+        event_type,
+        ACTION_ROOT_REVOCATION_ADDRESS_SET
+            | ACTION_ROOT_REVOCATION_ADDRESS_DISABLE
+            | ACTION_ROOT_ISSUER_STATE_CREATE
+            | ACTION_ISSUER_ROOT_PROXY
+            | ACTION_ISSUER_ROOT_OR_ISSUER
+            | ACTION_ISSUER_DIRECT
+            | ACTION_ISSUER_REVOCATION_DISABLE
+    )
+}
+
+fn project_revocation_governance_tx(
+    conn: &rusqlite::Connection,
+    envelope: &SuiEventEnvelope,
+    event: &GovernanceExecutionEvent,
+) -> anyhow::Result<()> {
+    if !matches!(
+        event.event_type,
+        ACTION_ROOT_REVOCATION_ADDRESS_SET
+            | ACTION_ROOT_REVOCATION_ADDRESS_DISABLE
+            | ACTION_ROOT_ISSUER_STATE_CREATE
+            | ACTION_ISSUER_ROOT_PROXY
+            | ACTION_ISSUER_ROOT_OR_ISSUER
+            | ACTION_ISSUER_DIRECT
+            | ACTION_ISSUER_REVOCATION_DISABLE
+    ) {
+        return Ok(());
+    }
+    let checkpoint = envelope
+        .checkpoint
+        .context("revocation governance event missing checkpoint")?;
+    let transaction_index = event_transaction_index(envelope)?;
+    if matches!(
+        event.event_type,
+        ACTION_ROOT_REVOCATION_ADDRESS_SET | ACTION_ROOT_REVOCATION_ADDRESS_DISABLE
+    ) {
+        conn.execute(
+            "INSERT OR REPLACE INTO revocation_global_configs
+             (governance_sequence, checkpoint, transaction_index, event_seq,
+              root_publish_address, enabled, tx_digest)
+             VALUES (?4, ?1, ?6, ?7, ?2, ?3, ?5)",
+            params![
+                checkpoint,
+                if event.event_type == ACTION_ROOT_REVOCATION_ADDRESS_SET {
+                    event.target_address.as_str()
+                } else {
+                    ZERO_ADDRESS
+                },
+                event.event_type == ACTION_ROOT_REVOCATION_ADDRESS_SET,
+                event.sequence,
+                envelope.tx_digest,
+                transaction_index,
+                envelope.event_seq,
+            ],
+        )?;
+        return Ok(());
+    }
+
+    let changes = revocation_state_changes(envelope)?;
+    if changes.len() != 1 {
+        anyhow::bail!(
+            "revocation governance transaction must change exactly one IssuerRevocationState"
+        );
+    }
+    let (state_id, json) = &changes[0];
+    let issuer_did = event.subject_did.clone();
+    let issuer_key = json_bytes_hex(json, "issuer_key")?;
+    let subject_type = json_u64(json, "subject_type")? as u8;
+    let authorization_version = json_u64(json, "authorization_version")?;
+    let bulletin_id = json_string(json, "bulletin_id")?;
+    let publish_mode = json_u64(json, "publish_mode")? as u8;
+    let issuer_publish_address = json_string(json, "issuer_publish_address")?;
+    let last_sequence = json_u64(json, "last_sequence")?;
+    let enabled = json_bool(json, "enabled")?;
+    let config_version = json_u64(json, "config_version")?;
+    let root_publish_address =
+        root_publish_address_at(conn, checkpoint, transaction_index, envelope.event_seq)?
+            .unwrap_or_default();
+
+    let expected_issuer_key = hex::encode(Sha256::digest(issuer_did.as_bytes()));
+    if issuer_key != expected_issuer_key || subject_type != event.subject_type {
+        anyhow::bail!("IssuerRevocationState does not match governance issuer binding");
+    }
+    let existing = conn
+        .query_row(
+            "SELECT issuer_did, issuer_key, subject_type, authorization_version, bulletin_id,
+                    config_version FROM issuer_revocation_states WHERE issuer_state_id=?1",
+            params![state_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u8>(2)?,
+                    row.get::<_, u64>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, u64>(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some(existing) = &existing {
+        if existing.0 != issuer_did
+            || existing.1 != issuer_key
+            || existing.2 != subject_type
+            || existing.3 != authorization_version
+            || existing.4 != bulletin_id
+            || config_version != existing.5 + 1
+        {
+            anyhow::bail!(
+                "IssuerRevocationState update violates immutable binding or version order"
+            );
+        }
+    } else {
+        let latest_authorization_version = conn.query_row(
+            "SELECT MAX(authorization_version) FROM issuer_revocation_states
+                 WHERE issuer_did=?1 AND subject_type=?2",
+            params![issuer_did, subject_type],
+            |row| row.get::<_, Option<u64>>(0),
+        )?;
+        let expected_authorization_version = latest_authorization_version
+            .map(|version| version + 1)
+            .unwrap_or(1);
+        if config_version != 1 || authorization_version != expected_authorization_version {
+            anyhow::bail!(
+                "new IssuerRevocationState has an invalid initial configuration or authorization generation"
+            );
+        }
+    }
+    conn.execute(
+        "INSERT INTO issuer_revocation_states
+         (issuer_state_id, issuer_did, issuer_key, subject_type, authorization_version,
+          bulletin_id, enabled, publish_mode, issuer_publish_address, config_version,
+          last_sequence, enable_checkpoint, last_checkpoint, stream_health)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, 'complete')
+         ON CONFLICT(issuer_state_id) DO UPDATE SET
+          enabled=excluded.enabled, publish_mode=excluded.publish_mode,
+          issuer_publish_address=excluded.issuer_publish_address,
+          config_version=excluded.config_version, last_checkpoint=excluded.last_checkpoint",
+        params![
+            state_id,
+            issuer_did,
+            issuer_key,
+            subject_type,
+            authorization_version,
+            bulletin_id,
+            enabled,
+            publish_mode,
+            issuer_publish_address,
+            config_version,
+            last_sequence,
+            checkpoint,
+        ],
+    )?;
+    conn.execute(
+        "INSERT OR REPLACE INTO revocation_publish_configs
+         (issuer_state_id, checkpoint, transaction_index, event_seq, config_version,
+          enabled, publish_mode, root_publish_address, issuer_publish_address, governance_sequence)
+         VALUES (?1, ?2, ?9, ?10, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            state_id,
+            checkpoint,
+            config_version,
+            enabled,
+            publish_mode,
+            root_publish_address,
+            issuer_publish_address,
+            event.sequence,
+            transaction_index,
+            envelope.event_seq,
+        ],
+    )?;
+    Ok(())
+}
+
+fn apply_credential_revoked_tx(
+    conn: &rusqlite::Connection,
+    envelope: &SuiEventEnvelope,
+    event: &CredentialRevokedEvent,
+    now_ms: u64,
+) -> anyhow::Result<()> {
+    if event.issuer_sequence == 0 {
+        anyhow::bail!("credential revocation sequence must be positive");
+    }
+    let checkpoint = envelope
+        .checkpoint
+        .context("credential revocation event missing checkpoint")?;
+    let transaction_index = event_transaction_index(envelope)?;
+    let sender = event_sender(envelope).context("credential revocation event missing sender")?;
+    let (issuer_did, issuer_key) = conn
+        .query_row(
+            "SELECT issuer_did, issuer_key FROM issuer_revocation_states WHERE issuer_state_id = ?1",
+            params![event.issuer_state_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .context("credential revocation references unknown issuer state")?;
+    let config = conn
+        .query_row(
+            "SELECT enabled, publish_mode, root_publish_address, issuer_publish_address
+             FROM revocation_publish_configs
+             WHERE issuer_state_id = ?1 AND
+               (checkpoint < ?2 OR checkpoint = ?2 AND
+                (transaction_index < ?3 OR transaction_index = ?3 AND event_seq <= ?4))
+             ORDER BY checkpoint DESC, transaction_index DESC, event_seq DESC LIMIT 1",
+            params![
+                event.issuer_state_id,
+                checkpoint,
+                transaction_index,
+                envelope.event_seq
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, bool>(0)?,
+                    row.get::<_, u8>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()?
+        .context("credential revocation has no effective publish configuration")?;
+    if !config.0 {
+        anyhow::bail!("credential revocation state was disabled at event checkpoint");
+    }
+    let sender = normalize_address(&sender);
+    let root_publish_address =
+        root_publish_address_at(conn, checkpoint, transaction_index, envelope.event_seq)?
+            .unwrap_or_default();
+    let root_allowed = matches!(config.1, 1 | 2)
+        && sender == normalize_address(&root_publish_address)
+        && root_config_enabled_at(conn, checkpoint, transaction_index, envelope.event_seq)?;
+    let issuer_allowed = matches!(config.1, 2 | 3) && sender == normalize_address(&config.3);
+    if !root_allowed && !issuer_allowed {
+        anyhow::bail!("credential revocation sender is not authorized by historical configuration");
+    }
+
+    let existing = conn
+        .query_row(
+            "SELECT credential_id_digest, tx_digest, event_seq FROM credential_revocations
+             WHERE issuer_state_id = ?1 AND issuer_sequence = ?2",
+            params![event.issuer_state_id, event.issuer_sequence],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some(existing) = existing {
+        if existing
+            == (
+                event.credential_id_digest.clone(),
+                envelope.tx_digest.clone(),
+                envelope.event_seq,
+            )
+        {
+            return Ok(());
+        }
+        anyhow::bail!("conflicting credential revocation sequence");
+    }
+    conn.execute(
+        "INSERT INTO credential_revocations
+         (issuer_state_id, issuer_sequence, issuer_did, issuer_key, credential_id_digest,
+          tx_digest, event_seq, checkpoint, transaction_index, sender, timestamp_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            event.issuer_state_id,
+            event.issuer_sequence,
+            issuer_did,
+            issuer_key,
+            event.credential_id_digest,
+            envelope.tx_digest,
+            envelope.event_seq,
+            checkpoint,
+            transaction_index,
+            sender,
+            envelope.timestamp_ms,
+        ],
+    )?;
+    let (count, maximum) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(issuer_sequence), 0) FROM credential_revocations
+         WHERE issuer_state_id=?1",
+        params![event.issuer_state_id],
+        |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
+    )?;
+    let health = if count == maximum { "complete" } else { "gap" };
+    conn.execute(
+        "UPDATE issuer_revocation_states
+         SET last_sequence=?2, last_checkpoint=?3, stream_health=?4, last_sync_at_ms=?5
+         WHERE issuer_state_id=?1",
+        params![event.issuer_state_id, maximum, checkpoint, health, now_ms],
+    )?;
+    Ok(())
+}
+
+fn revocation_check_tx(
+    conn: &rusqlite::Connection,
+    issuer_did: &str,
+    credential_id_digest: &str,
+    now_ms: u64,
+) -> anyhow::Result<RevocationCheck> {
+    let mut statement = conn.prepare(
+        "SELECT issuer_state_id, stream_health, last_sync_at_ms
+         FROM issuer_revocation_states WHERE issuer_did=?1",
+    )?;
+    let states = statement
+        .query_map(params![issuer_did], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<u64>>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    if states.is_empty() {
+        return Ok(RevocationCheck {
+            enabled: false,
+            revoked: false,
+            status: "not_enabled".to_string(),
+            issuer_did: issuer_did.to_string(),
+            credential_id_digest: credential_id_digest.to_string(),
+            issuer_state_id: None,
+            issuer_sequence: None,
+            checkpoint: None,
+            transaction_digest: None,
+            stream_health: "not_enabled".to_string(),
+        });
+    }
+    let global_last_sync = status_tx(conn)?.last_sync_at_ms;
+    let issuer_key = hex::encode(Sha256::digest(issuer_did.as_bytes()));
+    let health = if states.iter().any(|state| state.1 == "gap") {
+        "gap"
+    } else if global_last_sync.is_none() {
+        "incomplete"
+    } else if now_ms.saturating_sub(global_last_sync.unwrap_or_default()) > 60_000 {
+        "stale"
+    } else {
+        "complete"
+    };
+    let revoked = conn
+        .query_row(
+            "SELECT issuer_state_id, issuer_sequence, checkpoint, tx_digest
+             FROM credential_revocations
+             WHERE issuer_key=?1 AND credential_id_digest=?2
+             ORDER BY checkpoint DESC LIMIT 1",
+            params![issuer_key, credential_id_digest],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u64>(1)?,
+                    row.get::<_, u64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    if revoked.is_none() && health != "complete" {
+        return Ok(RevocationCheck {
+            enabled: true,
+            revoked: false,
+            status: "unknown".to_string(),
+            issuer_did: issuer_did.to_string(),
+            credential_id_digest: credential_id_digest.to_string(),
+            issuer_state_id: None,
+            issuer_sequence: None,
+            checkpoint: None,
+            transaction_digest: None,
+            stream_health: health.to_string(),
+        });
+    }
+    Ok(RevocationCheck {
+        enabled: true,
+        revoked: revoked.is_some(),
+        status: if revoked.is_some() {
+            "revoked"
+        } else {
+            "not_observed"
+        }
+        .to_string(),
+        issuer_did: issuer_did.to_string(),
+        credential_id_digest: credential_id_digest.to_string(),
+        issuer_state_id: revoked.as_ref().map(|value| value.0.clone()),
+        issuer_sequence: revoked.as_ref().map(|value| value.1),
+        checkpoint: revoked.as_ref().map(|value| value.2),
+        transaction_digest: revoked.map(|value| value.3),
+        stream_health: health.to_string(),
+    })
+}
+
+fn root_publish_address_at(
+    conn: &rusqlite::Connection,
+    checkpoint: u64,
+    transaction_index: u64,
+    event_seq: u64,
+) -> anyhow::Result<Option<String>> {
+    conn.query_row(
+        "SELECT root_publish_address FROM revocation_global_configs
+         WHERE enabled=1 AND (checkpoint < ?1 OR checkpoint = ?1 AND
+           (transaction_index < ?2 OR transaction_index = ?2 AND event_seq <= ?3))
+         ORDER BY checkpoint DESC, transaction_index DESC, event_seq DESC LIMIT 1",
+        params![checkpoint, transaction_index, event_seq],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn root_config_enabled_at(
+    conn: &rusqlite::Connection,
+    checkpoint: u64,
+    transaction_index: u64,
+    event_seq: u64,
+) -> anyhow::Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT enabled FROM revocation_global_configs
+             WHERE checkpoint < ?1 OR checkpoint = ?1 AND
+               (transaction_index < ?2 OR transaction_index = ?2 AND event_seq <= ?3)
+             ORDER BY checkpoint DESC, transaction_index DESC, event_seq DESC LIMIT 1",
+            params![checkpoint, transaction_index, event_seq],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+fn event_sender(envelope: &SuiEventEnvelope) -> Option<String> {
+    envelope
+        .raw_json
+        .pointer("/transactionContext/sender")
+        .or_else(|| envelope.raw_json.get("transactionSender"))
+        .or_else(|| envelope.raw_json.get("sender"))
+        .and_then(serde_json::Value::as_str)
+        .map(ToString::to_string)
+}
+
+fn event_transaction_index(envelope: &SuiEventEnvelope) -> anyhow::Result<u64> {
+    envelope
+        .raw_json
+        .pointer("/transactionContext/transactionIndex")
+        .or_else(|| envelope.raw_json.get("transactionIndex"))
+        .and_then(serde_json::Value::as_u64)
+        .context("revocation event missing transaction index")
+}
+
+fn revocation_state_changes(
+    envelope: &SuiEventEnvelope,
+) -> anyhow::Result<Vec<(String, serde_json::Value)>> {
+    let changes = envelope
+        .raw_json
+        .pointer("/transactionContext/objectChanges")
+        .or_else(|| envelope.raw_json.get("objectChanges"))
+        .and_then(serde_json::Value::as_array)
+        .context("revocation governance event missing object changes")?;
+    changes
+        .iter()
+        .filter(|change| {
+            change
+                .get("objectType")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| value.ends_with("::bulletin::IssuerRevocationState"))
+        })
+        .map(|change| {
+            Ok((
+                change
+                    .get("objectId")
+                    .and_then(serde_json::Value::as_str)
+                    .context("IssuerRevocationState change missing object ID")?
+                    .to_string(),
+                change
+                    .get("json")
+                    .cloned()
+                    .context("IssuerRevocationState change missing JSON")?,
+            ))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()
+}
+
+fn json_value<'a>(value: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+    if let Some(found) = value.get(name) {
+        return Some(found);
+    }
+    value
+        .as_object()?
+        .values()
+        .find_map(|child| json_value(child, name))
+}
+
+fn json_string(value: &serde_json::Value, name: &str) -> anyhow::Result<String> {
+    let value = json_value(value, name).with_context(|| format!("missing object field {name}"))?;
+    if let Some(text) = value.as_str() {
+        return Ok(text.to_string());
+    }
+    if let Some(bytes) = value.as_array() {
+        let decoded = bytes
+            .iter()
+            .map(|item| item.as_u64().and_then(|v| u8::try_from(v).ok()))
+            .collect::<Option<Vec<_>>>()
+            .context("invalid byte vector object field")?;
+        return Ok(hex::encode(decoded));
+    }
+    anyhow::bail!("invalid string object field {name}")
+}
+
+fn json_bytes_hex(value: &serde_json::Value, name: &str) -> anyhow::Result<String> {
+    let value = json_value(value, name).with_context(|| format!("missing object field {name}"))?;
+    if let Some(text) = value.as_str() {
+        let normalized = text.strip_prefix("0x").unwrap_or(text);
+        if normalized.len() == 64 && normalized.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Ok(normalized.to_ascii_lowercase());
+        }
+        return BASE64_STANDARD
+            .decode(text)
+            .map(hex::encode)
+            .with_context(|| format!("invalid byte vector object field {name}"));
+    }
+    let bytes = value
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .map(|item| item.as_u64().and_then(|number| u8::try_from(number).ok()))
+                .collect::<Option<Vec<_>>>()
+        })
+        .with_context(|| format!("invalid byte vector object field {name}"))?;
+    Ok(hex::encode(bytes))
+}
+
+fn json_u64(value: &serde_json::Value, name: &str) -> anyhow::Result<u64> {
+    let value = json_value(value, name).with_context(|| format!("missing object field {name}"))?;
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+        .with_context(|| format!("invalid u64 object field {name}"))
+}
+
+fn json_bool(value: &serde_json::Value, name: &str) -> anyhow::Result<bool> {
+    json_value(value, name)
+        .and_then(serde_json::Value::as_bool)
+        .with_context(|| format!("invalid bool object field {name}"))
 }
 
 fn status_tx(conn: &rusqlite::Connection) -> anyhow::Result<IndexerStatus> {
@@ -1914,5 +2666,433 @@ mod tests {
         assert_eq!(revoked.sequence, 2);
         assert_eq!(revoked.subject_status_label, "revoked");
         assert!(store.governance_event_at(3, did, 5000).unwrap().is_none());
+    }
+
+    #[test]
+    fn revocation_projection_covers_historical_state_generations() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.migrate().unwrap();
+        let issuer = "did:oan:INRG:revocation-test";
+        let root = "did:oan:ROOT:revocation-test";
+        let issuer_key = hex::encode(Sha256::digest(issuer.as_bytes()));
+
+        let mut global = governance_for(
+            1,
+            ACTION_ROOT_REVOCATION_ADDRESS_SET,
+            SubjectType::None.code(),
+            root,
+            SubjectStatus::None.code(),
+            vec![],
+            "",
+            "revocation-g1",
+        );
+        global.target_address = "0xabc".to_string();
+        let mut global_envelope = envelope("tx-global", 0, 1);
+        global_envelope.raw_json = json!({"sender":"0xadmin","transactionIndex":0});
+        store
+            .apply_event_page(
+                "test",
+                std::slice::from_ref(&global_envelope),
+                &[],
+                &[(global_envelope.clone(), global)],
+                &[],
+                None,
+                Some(1),
+                1_000,
+            )
+            .unwrap();
+
+        let mut state_event = governance_for(
+            2,
+            ACTION_ISSUER_ROOT_PROXY,
+            SubjectType::Registrar.code(),
+            issuer,
+            SubjectStatus::None.code(),
+            vec![],
+            "revocation-g1",
+            "revocation-g2",
+        );
+        state_event.target_address = ZERO_ADDRESS.to_string();
+        let mut state_envelope = envelope("tx-state", 0, 2);
+        state_envelope.raw_json = json!({
+            "sender":"0xadmin",
+            "transactionIndex":0,
+            "objectChanges":[{
+                "objectId":"0xstate-old",
+                "objectType":"0xpackage::bulletin::IssuerRevocationState",
+                "json":{
+                    "bulletin_id":"0xbulletin",
+                    "issuer_key":issuer_key.clone(),
+                    "subject_type":1,
+                    "authorization_version":1,
+                    "publish_mode":1,
+                    "issuer_publish_address":ZERO_ADDRESS,
+                    "last_sequence":0,
+                    "enabled":true,
+                    "config_version":1
+                }
+            }]
+        });
+        let mut missing_state_change = state_envelope.clone();
+        missing_state_change.tx_digest = "tx-state-missing-change".to_string();
+        missing_state_change.raw_json = json!({"sender":"0xadmin","transactionIndex":0});
+        assert!(
+            store
+                .apply_event_page(
+                    "test",
+                    std::slice::from_ref(&missing_state_change),
+                    &[],
+                    &[(missing_state_change.clone(), state_event.clone())],
+                    &[],
+                    None,
+                    Some(2),
+                    2_000,
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .raw_events(10)
+                .unwrap()
+                .iter()
+                .all(|event| event.tx_digest != "tx-state-missing-change")
+        );
+        store
+            .apply_event_page(
+                "test",
+                std::slice::from_ref(&state_envelope),
+                &[],
+                &[(state_envelope.clone(), state_event)],
+                &[],
+                None,
+                Some(2),
+                2_000,
+            )
+            .unwrap();
+        assert!(
+            store
+                .subject(SubjectType::Registrar.code(), issuer)
+                .unwrap()
+                .is_none()
+        );
+
+        let mut revoked_envelope = envelope("tx-revoked", 0, 3);
+        revoked_envelope.event_type = "0xpackage::bulletin::CredentialRevoked".to_string();
+        revoked_envelope.raw_json = json!({"sender":"0xabc","transactionIndex":0});
+        let revoked = CredentialRevokedEvent {
+            issuer_state_id: "0xstate-old".to_string(),
+            credential_id_digest: "22".repeat(32),
+            issuer_sequence: 1,
+        };
+        let mut unauthorized = revoked_envelope.clone();
+        unauthorized.tx_digest = "tx-revoked-unauthorized".to_string();
+        unauthorized.raw_json = json!({"sender":"0xdef","transactionIndex":0});
+        assert!(
+            store
+                .apply_event_page(
+                    "test",
+                    std::slice::from_ref(&unauthorized),
+                    &[],
+                    &[],
+                    &[(unauthorized.clone(), revoked.clone())],
+                    None,
+                    Some(3),
+                    3_000,
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .raw_events(10)
+                .unwrap()
+                .iter()
+                .all(|event| event.tx_digest != "tx-revoked-unauthorized")
+        );
+        let mut missing_position = revoked_envelope.clone();
+        missing_position.tx_digest = "tx-missing-position".to_string();
+        missing_position.raw_json = json!({"sender":"0xabc"});
+        assert!(
+            store
+                .apply_event_page(
+                    "test",
+                    std::slice::from_ref(&missing_position),
+                    &[],
+                    &[],
+                    &[(missing_position.clone(), revoked.clone())],
+                    None,
+                    Some(3),
+                    3_000,
+                )
+                .is_err()
+        );
+        store
+            .apply_event_page(
+                "test",
+                std::slice::from_ref(&revoked_envelope),
+                &[],
+                &[],
+                &[(revoked_envelope.clone(), revoked.clone())],
+                None,
+                Some(3),
+                3_000,
+            )
+            .unwrap();
+        store
+            .apply_event_page(
+                "test",
+                std::slice::from_ref(&revoked_envelope),
+                &[],
+                &[],
+                &[(revoked_envelope.clone(), revoked.clone())],
+                None,
+                Some(3),
+                3_001,
+            )
+            .unwrap();
+        let mut conflicting_replay_envelope = revoked_envelope.clone();
+        conflicting_replay_envelope.tx_digest = "tx-revoked-conflict".to_string();
+        let conflicting_replay = CredentialRevokedEvent {
+            issuer_state_id: "0xstate-old".to_string(),
+            credential_id_digest: "23".repeat(32),
+            issuer_sequence: 1,
+        };
+        assert!(
+            store
+                .apply_event_page(
+                    "test",
+                    std::slice::from_ref(&conflicting_replay_envelope),
+                    &[],
+                    &[],
+                    &[(conflicting_replay_envelope.clone(), conflicting_replay)],
+                    None,
+                    Some(3),
+                    3_002,
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .raw_events(10)
+                .unwrap()
+                .iter()
+                .all(|event| event.tx_digest != "tx-missing-position"
+                    && event.tx_digest != "tx-revoked-conflict")
+        );
+
+        let mut next_generation = governance_for(
+            3,
+            ACTION_ISSUER_ROOT_PROXY,
+            SubjectType::Registrar.code(),
+            issuer,
+            SubjectStatus::None.code(),
+            vec![],
+            "revocation-g2",
+            "revocation-g3",
+        );
+        next_generation.target_address = ZERO_ADDRESS.to_string();
+        let mut next_envelope = envelope("tx-state-next", 0, 4);
+        next_envelope.raw_json = json!({
+            "sender":"0xadmin",
+            "transactionIndex":0,
+            "objectChanges":[{
+                "objectId":"0xstate-new",
+                "objectType":"0xpackage::bulletin::IssuerRevocationState",
+                "json":{
+                    "bulletin_id":"0xbulletin","issuer_key":issuer_key,
+                    "subject_type":1,"authorization_version":2,"publish_mode":1,
+                    "issuer_publish_address":ZERO_ADDRESS,"last_sequence":0,
+                    "enabled":true,"config_version":1
+                }
+            }]
+        });
+        store
+            .apply_event_page(
+                "test",
+                std::slice::from_ref(&next_envelope),
+                &[],
+                &[(next_envelope.clone(), next_generation)],
+                &[],
+                None,
+                Some(4),
+                4_000,
+            )
+            .unwrap();
+
+        let result = store
+            .revocation_check(issuer, &"22".repeat(32), 4_001)
+            .unwrap();
+        assert!(result.enabled);
+        assert!(result.revoked);
+        assert_eq!(result.status, "revoked");
+        assert_eq!(result.stream_health, "complete");
+        assert_eq!(result.issuer_state_id.as_deref(), Some("0xstate-old"));
+
+        let missing = store
+            .revocation_check(issuer, &"33".repeat(32), 4_001)
+            .unwrap();
+        assert!(!missing.revoked);
+        assert_eq!(missing.status, "not_observed");
+        let disabled = store
+            .revocation_check("did:oan:INRG:not-enabled", &"33".repeat(32), 3_001)
+            .unwrap();
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.stream_health, "not_enabled");
+
+        let mut gap_envelope = envelope("tx-gap-2", 0, 5);
+        gap_envelope.event_type = "0xpackage::bulletin::CredentialRevoked".to_string();
+        gap_envelope.raw_json = json!({"sender":"0xabc","transactionIndex":0});
+        let gap_event = CredentialRevokedEvent {
+            issuer_state_id: "0xstate-new".to_string(),
+            credential_id_digest: "44".repeat(32),
+            issuer_sequence: 2,
+        };
+        store
+            .apply_event_page(
+                "test",
+                std::slice::from_ref(&gap_envelope),
+                &[],
+                &[],
+                &[(gap_envelope.clone(), gap_event)],
+                None,
+                Some(5),
+                5_000,
+            )
+            .unwrap();
+        let unknown = store
+            .revocation_check(issuer, &"33".repeat(32), 5_001)
+            .unwrap();
+        assert_eq!(unknown.status, "unknown");
+        assert_eq!(unknown.stream_health, "gap");
+        let issuer_b = "did:oan:INRG:revocation-test-b";
+        store
+            .conn
+            .execute(
+                "INSERT INTO issuer_revocation_states
+             (issuer_state_id, issuer_did, issuer_key, subject_type, authorization_version,
+              bulletin_id, enabled, publish_mode, issuer_publish_address, config_version,
+              last_sequence, enable_checkpoint, last_checkpoint, stream_health, last_sync_at_ms)
+             VALUES ('0xstate-b', ?1, ?2, 1, 1, '0xbulletin', 1, 1, ?3, 1, 0, 4, 4,
+                     'complete', 5000)",
+                params![
+                    issuer_b,
+                    hex::encode(Sha256::digest(issuer_b.as_bytes())),
+                    ZERO_ADDRESS,
+                ],
+            )
+            .unwrap();
+        let issuer_b_result = store
+            .revocation_check(issuer_b, &"66".repeat(32), 5_001)
+            .unwrap();
+        assert_eq!(issuer_b_result.status, "not_observed");
+        assert_eq!(issuer_b_result.stream_health, "complete");
+        assert!(
+            store
+                .revocation_check(issuer, &"22".repeat(32), 5_001)
+                .unwrap()
+                .revoked
+        );
+
+        let mut fill_envelope = envelope("tx-gap-1", 0, 6);
+        fill_envelope.event_type = "0xpackage::bulletin::CredentialRevoked".to_string();
+        fill_envelope.raw_json = json!({"sender":"0xabc","transactionIndex":0});
+        let fill_event = CredentialRevokedEvent {
+            issuer_state_id: "0xstate-new".to_string(),
+            credential_id_digest: "55".repeat(32),
+            issuer_sequence: 1,
+        };
+        store
+            .apply_event_page(
+                "test",
+                std::slice::from_ref(&fill_envelope),
+                &[],
+                &[],
+                &[(fill_envelope.clone(), fill_event)],
+                None,
+                Some(6),
+                6_000,
+            )
+            .unwrap();
+        let recovered = store
+            .revocation_check(issuer, &"33".repeat(32), 6_001)
+            .unwrap();
+        assert_eq!(recovered.status, "not_observed");
+        assert_eq!(recovered.stream_health, "complete");
+    }
+
+    #[test]
+    fn historical_root_configuration_uses_transaction_order_within_checkpoint() {
+        let store = test_store();
+        store.migrate().unwrap();
+        for (sequence, transaction_index, address, enabled) in [
+            (1_u64, 1_u64, "0x1", true),
+            (2, 3, "0x2", true),
+            (3, 5, ZERO_ADDRESS, false),
+        ] {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO revocation_global_configs
+                 (governance_sequence, checkpoint, transaction_index, event_seq,
+                  root_publish_address, enabled, tx_digest)
+                 VALUES (?1, 10, ?2, 0, ?3, ?4, ?5)",
+                    params![
+                        sequence,
+                        transaction_index,
+                        address,
+                        enabled,
+                        format!("tx-{sequence}")
+                    ],
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            root_publish_address_at(&store.conn, 10, 2, 0)
+                .unwrap()
+                .as_deref(),
+            Some("0x1")
+        );
+        assert_eq!(
+            root_publish_address_at(&store.conn, 10, 4, 0)
+                .unwrap()
+                .as_deref(),
+            Some("0x2")
+        );
+        assert!(root_config_enabled_at(&store.conn, 10, 4, 0).unwrap());
+        assert!(!root_config_enabled_at(&store.conn, 10, 6, 0).unwrap());
+    }
+
+    #[test]
+    fn revocation_event_cursor_does_not_skip_events_in_the_same_checkpoint() {
+        let store = test_store();
+        for (sequence, transaction_index) in [(1_u64, 2_u64), (2, 3)] {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO credential_revocations
+                 (issuer_state_id, issuer_sequence, issuer_did, issuer_key,
+                  credential_id_digest, tx_digest, event_seq, checkpoint,
+                  transaction_index, sender, timestamp_ms)
+                 VALUES ('0xstate', ?1, 'did:oan:INRG:cursor', ?2, ?3, ?4, 0, 10, ?5,
+                         '0x1', 1000)",
+                    params![
+                        sequence,
+                        hex::encode(Sha256::digest(b"did:oan:INRG:cursor")),
+                        format!("{sequence:064x}"),
+                        format!("tx-{sequence}"),
+                        transaction_index,
+                    ],
+                )
+                .unwrap();
+        }
+        let first = store.revocation_events(None, None, 1).unwrap();
+        assert_eq!(first.len(), 1);
+        let cursor = (
+            first[0].checkpoint,
+            first[0].transaction_index,
+            first[0].event_seq,
+        );
+        let second = store.revocation_events(None, Some(cursor), 1).unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].issuer_sequence, 2);
     }
 }

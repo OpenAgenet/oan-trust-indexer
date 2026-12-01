@@ -7,7 +7,9 @@ use anyhow::Context;
 use prost_types::{Timestamp, Value as ProstValue, value::Kind};
 use serde_json::{Map, Number, Value};
 use sui_rpc::field::{FieldMask, FieldMaskUtil};
-use sui_rpc::proto::sui::rpc::v2::{GetCheckpointRequest, GetServiceInfoRequest};
+use sui_rpc::proto::sui::rpc::v2::{
+    GetCheckpointRequest, GetServiceInfoRequest, GetTransactionRequest,
+};
 
 use crate::domain::SuiEventEnvelope;
 
@@ -55,6 +57,7 @@ impl SuiGrpcClient {
             "sequence_number",
             "digest",
             "transactions.digest",
+            "transactions.transaction.sender",
             "transactions.events.events.package_id",
             "transactions.events.events.module",
             "transactions.events.events.sender",
@@ -62,6 +65,10 @@ impl SuiGrpcClient {
             "transactions.events.events.json",
             "transactions.checkpoint",
             "transactions.timestamp",
+            "objects.object_id",
+            "objects.object_type",
+            "objects.previous_transaction",
+            "objects.json",
         ]));
         let response = client.get_checkpoint(request).await?;
         let checkpoint = response
@@ -69,9 +76,24 @@ impl SuiGrpcClient {
             .checkpoint
             .context("gRPC checkpoint response missing checkpoint")?;
         let sequence = checkpoint.sequence_number.unwrap_or_default();
+        let checkpoint_objects = checkpoint.objects.as_ref().map(|set| &set.objects);
         let mut envelopes = Vec::new();
-        for transaction in checkpoint.transactions {
+        for (transaction_index, transaction) in checkpoint.transactions.into_iter().enumerate() {
             let tx_digest = transaction.digest.unwrap_or_default();
+            let transaction_sender = transaction
+                .transaction
+                .as_ref()
+                .and_then(|value| value.sender.clone());
+            let object_changes = transaction
+                .objects
+                .as_ref()
+                .map(|set| &set.objects)
+                .or(checkpoint_objects)
+                .into_iter()
+                .flatten()
+                .filter(|object| object.previous_transaction.as_deref() == Some(&tx_digest))
+                .map(object_change_json)
+                .collect::<anyhow::Result<Vec<_>>>()?;
             let timestamp_ms = transaction
                 .timestamp
                 .as_ref()
@@ -87,6 +109,11 @@ impl SuiGrpcClient {
                         continue;
                     }
                     let event_type = event.event_type.unwrap_or_default();
+                    if event.sender.as_deref() != transaction_sender.as_deref() {
+                        anyhow::bail!(
+                            "event sender does not match transaction sender for {tx_digest}"
+                        );
+                    }
                     let parsed_json = event
                         .json
                         .as_deref()
@@ -96,10 +123,13 @@ impl SuiGrpcClient {
                     let raw_json = serde_json::json!({
                         "checkpoint": sequence,
                         "transactionDigest": tx_digest,
+                        "transactionIndex": transaction_index,
                         "eventIndex": event_index,
                         "packageId": package_id,
                         "module": "bulletin",
                         "sender": event.sender,
+                        "transactionSender": transaction_sender,
+                        "objectChanges": object_changes,
                         "type": event_type,
                         "parsedJson": parsed_json,
                     });
@@ -120,6 +150,75 @@ impl SuiGrpcClient {
         }
         Ok(envelopes)
     }
+
+    pub async fn transaction_context(&self, tx_digest: &str) -> anyhow::Result<Value> {
+        let mut client = self.client.clone().ledger_client();
+        let mut request = GetTransactionRequest::default();
+        request.digest = Some(tx_digest.to_string());
+        request.read_mask = Some(FieldMask::from_paths([
+            "digest",
+            "transaction.sender",
+            "checkpoint",
+            "objects.object_id",
+            "objects.object_type",
+            "objects.previous_transaction",
+            "objects.json",
+        ]));
+        let transaction = client
+            .get_transaction(request)
+            .await?
+            .into_inner()
+            .transaction
+            .context("gRPC transaction response missing transaction")?;
+        let sender = transaction
+            .transaction
+            .and_then(|value| value.sender)
+            .context("gRPC transaction response missing sender")?;
+        let checkpoint = transaction
+            .checkpoint
+            .context("gRPC transaction response missing checkpoint")?;
+        let transaction_index = self.transaction_index(checkpoint, tx_digest).await?;
+        let object_changes = transaction
+            .objects
+            .map(|set| set.objects)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|object| object.previous_transaction.as_deref() == Some(tx_digest))
+            .map(|object| object_change_json(&object))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(serde_json::json!({
+            "sender": sender,
+            "checkpoint": checkpoint,
+            "transactionIndex": transaction_index,
+            "objectChanges": object_changes,
+        }))
+    }
+
+    async fn transaction_index(&self, checkpoint: u64, tx_digest: &str) -> anyhow::Result<u64> {
+        let mut client = self.client.clone().ledger_client();
+        let mut request = GetCheckpointRequest::by_sequence_number(checkpoint);
+        request.read_mask = Some(FieldMask::from_paths(["transactions.digest"]));
+        let checkpoint = client
+            .get_checkpoint(request)
+            .await?
+            .into_inner()
+            .checkpoint
+            .context("gRPC checkpoint response missing checkpoint")?;
+        checkpoint
+            .transactions
+            .iter()
+            .position(|transaction| transaction.digest.as_deref() == Some(tx_digest))
+            .and_then(|index| u64::try_from(index).ok())
+            .context("transaction missing from its confirmed checkpoint")
+    }
+}
+
+fn object_change_json(object: &sui_rpc::proto::sui::rpc::v2::Object) -> anyhow::Result<Value> {
+    Ok(serde_json::json!({
+        "objectId": object.object_id,
+        "objectType": object.object_type,
+        "json": object.json.as_deref().map(prost_value_to_json).transpose()?.unwrap_or(Value::Null),
+    }))
 }
 
 fn timestamp_to_millis(timestamp: &Timestamp) -> anyhow::Result<u64> {

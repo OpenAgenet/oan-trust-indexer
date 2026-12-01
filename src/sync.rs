@@ -13,8 +13,9 @@ use tracing::info;
 
 use crate::config::IndexerConfig;
 use crate::domain::{
-    BulletinInitializedEvent, EVENT_BULLETIN_INITIALIZED, EVENT_GOVERNANCE_EXECUTION,
-    GovernanceExecutionEvent, SubjectStatus, SubjectType, SuiEventEnvelope, action_label,
+    BulletinInitializedEvent, CredentialRevokedEvent, EVENT_BULLETIN_INITIALIZED,
+    EVENT_CREDENTIAL_REVOKED, EVENT_GOVERNANCE_EXECUTION, GovernanceExecutionEvent, SubjectStatus,
+    SubjectType, SuiEventEnvelope, action_label,
 };
 use crate::event_source::{BulletinEventSource, EventCursor, EventPage};
 use crate::grpc::{parse_string_field, parse_string_vec_field, parse_u8_field, parse_u64_field};
@@ -39,6 +40,7 @@ pub struct SyncSummary {
     pub raw_events_written: u64,
     pub decoded_initialization_events: u64,
     pub decoded_governance_events: u64,
+    pub decoded_revocation_events: u64,
     pub has_more: bool,
 }
 
@@ -68,6 +70,7 @@ impl SyncService {
         let mut raw_events_written = 0;
         let mut decoded_initialization_events = 0;
         let mut decoded_governance_events = 0;
+        let mut decoded_revocation_events = 0;
         let mut has_more = false;
 
         for page_index in 0..self.config.sync.max_pages_per_sync {
@@ -81,6 +84,7 @@ impl SyncService {
             raw_events_written += applied.raw_events_written;
             decoded_initialization_events += applied.decoded_initialization_events;
             decoded_governance_events += applied.decoded_governance_events;
+            decoded_revocation_events += applied.decoded_revocation_events;
             next_cursor = page.next_cursor.clone();
             info!(
                 source = %self.event_source.source_name(),
@@ -116,6 +120,7 @@ impl SyncService {
             raw_events_written,
             decoded_initialization_events,
             decoded_governance_events,
+            decoded_revocation_events,
             rpc_requests,
             lag_checkpoints = ?lag_checkpoints,
             "sync completed"
@@ -132,6 +137,7 @@ impl SyncService {
             raw_events_written,
             decoded_initialization_events,
             decoded_governance_events,
+            decoded_revocation_events,
             has_more,
         })
     }
@@ -140,6 +146,7 @@ impl SyncService {
         let now = now_ms();
         let mut initializations = Vec::new();
         let mut governance_events = Vec::new();
+        let mut revocations = Vec::new();
         for envelope in &page.events {
             if envelope.event_type.ends_with(EVENT_BULLETIN_INITIALIZED) {
                 let event = decode_initialized_event(envelope)?;
@@ -147,6 +154,8 @@ impl SyncService {
             } else if envelope.event_type.ends_with(EVENT_GOVERNANCE_EXECUTION) {
                 let event = decode_governance_event(envelope)?;
                 governance_events.push((envelope.clone(), event));
+            } else if envelope.event_type.ends_with(EVENT_CREDENTIAL_REVOKED) {
+                revocations.push((envelope.clone(), decode_credential_revoked_event(envelope)?));
             }
         }
         governance_events.sort_by_key(|item| item.1.sequence);
@@ -161,6 +170,7 @@ impl SyncService {
             &page.events,
             &initializations,
             &governance_events,
+            &revocations,
             page.next_cursor.as_ref(),
             last_processed_checkpoint,
             now,
@@ -169,6 +179,7 @@ impl SyncService {
             raw_events_written: page.events.len() as u64,
             decoded_initialization_events: initializations.len() as u64,
             decoded_governance_events: governance_events.len() as u64,
+            decoded_revocation_events: revocations.len() as u64,
         })
     }
 }
@@ -178,6 +189,23 @@ struct ApplySummary {
     raw_events_written: u64,
     decoded_initialization_events: u64,
     decoded_governance_events: u64,
+    decoded_revocation_events: u64,
+}
+
+fn decode_credential_revoked_event(
+    envelope: &SuiEventEnvelope,
+) -> anyhow::Result<CredentialRevokedEvent> {
+    let json = &envelope.parsed_json;
+    let issuer_state_id = parse_string_field(json, "issuer_state_id")?;
+    let digest = decode_bytes_field(parse_string_field(json, "credential_id_digest")?);
+    if digest.len() != 64 || !digest.bytes().all(|value| value.is_ascii_hexdigit()) {
+        anyhow::bail!("invalid credential revocation digest");
+    }
+    Ok(CredentialRevokedEvent {
+        issuer_state_id,
+        credential_id_digest: digest.to_ascii_lowercase(),
+        issuer_sequence: parse_u64_field(json, "issuer_sequence")?,
+    })
 }
 
 fn decode_initialized_event(
@@ -484,6 +512,21 @@ mod tests {
             decoded.event_digest,
             "f15c63734ad8c38674400eceec118e62021f2550883e20128b72ab7906ca7cef"
         );
+    }
+
+    #[test]
+    fn decodes_credential_revocation_with_canonical_digest() {
+        let mut envelope = governance_envelope(1, "", "digest");
+        envelope.event_type = "0xpackage::bulletin::CredentialRevoked".to_string();
+        envelope.parsed_json = json!({
+            "issuer_state_id":"0xstate",
+            "credential_id_digest":BASE64_STANDARD.encode([0x22_u8; 32]),
+            "issuer_sequence":"7"
+        });
+        let event = decode_credential_revoked_event(&envelope).unwrap();
+        assert_eq!(event.issuer_state_id, "0xstate");
+        assert_eq!(event.credential_id_digest, "22".repeat(32));
+        assert_eq!(event.issuer_sequence, 7);
     }
 
     struct MockEventSource {

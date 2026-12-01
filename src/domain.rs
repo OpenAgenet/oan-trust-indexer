@@ -8,6 +8,7 @@ use serde_json::Value;
 
 pub const EVENT_BULLETIN_INITIALIZED: &str = "BulletinInitializedEvent";
 pub const EVENT_GOVERNANCE_EXECUTION: &str = "GovernanceExecutionEvent";
+pub const EVENT_CREDENTIAL_REVOKED: &str = "CredentialRevoked";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -119,6 +120,13 @@ pub fn action_label(code: u8) -> String {
         43 => "vc_issuer_recover",
         44 => "vc_issuer_revoke",
         51 => "root_did_rotate",
+        61 => "root_revocation_address_set",
+        62 => "root_revocation_address_disable",
+        63 => "root_issuer_state_create",
+        71 => "issuer_root_proxy",
+        72 => "issuer_root_or_issuer",
+        73 => "issuer_direct",
+        74 => "issuer_revocation_disable",
         _ => return format!("unknown_{code}"),
     }
     .to_string()
@@ -199,6 +207,52 @@ pub struct GovernanceExecutionEvent {
     pub previous_event_digest: String,
     pub event_digest: String,
     pub emitted_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CredentialRevokedEvent {
+    pub issuer_state_id: String,
+    pub credential_id_digest: String,
+    pub issuer_sequence: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialRevocationRecord {
+    pub issuer_state_id: String,
+    pub issuer_sequence: u64,
+    pub issuer_did: String,
+    pub credential_id_digest: String,
+    pub transaction_digest: String,
+    pub event_seq: u64,
+    pub checkpoint: u64,
+    pub transaction_index: u64,
+    pub sender: String,
+    pub timestamp_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RevocationHealthSummary {
+    pub issuer_count: u64,
+    pub complete_count: u64,
+    pub gap_count: u64,
+    pub stale: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RevocationCheck {
+    pub enabled: bool,
+    pub revoked: bool,
+    pub status: String,
+    pub issuer_did: String,
+    pub credential_id_digest: String,
+    pub issuer_state_id: Option<String>,
+    pub issuer_sequence: Option<u64>,
+    pub checkpoint: Option<u64>,
+    pub transaction_digest: Option<String>,
+    pub stream_health: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -356,6 +410,13 @@ mod tests {
             (43, "vc_issuer_recover"),
             (44, "vc_issuer_revoke"),
             (51, "root_did_rotate"),
+            (61, "root_revocation_address_set"),
+            (62, "root_revocation_address_disable"),
+            (63, "root_issuer_state_create"),
+            (71, "issuer_root_proxy"),
+            (72, "issuer_root_or_issuer"),
+            (73, "issuer_direct"),
+            (74, "issuer_revocation_disable"),
         ];
         for (code, label) in expected {
             assert_eq!(action_label(code), label);
@@ -427,6 +488,25 @@ mod tests {
             ("ACTION_VC_ISSUER_SUSPEND", "vc_issuer_suspend"),
             ("ACTION_VC_ISSUER_RECOVER", "vc_issuer_recover"),
             ("ACTION_VC_ISSUER_REVOKE", "vc_issuer_revoke"),
+            (
+                "ACTION_ROOT_REVOCATION_ADDRESS_SET",
+                "root_revocation_address_set",
+            ),
+            (
+                "ACTION_ROOT_REVOCATION_ADDRESS_DISABLE",
+                "root_revocation_address_disable",
+            ),
+            (
+                "ACTION_ROOT_ISSUER_STATE_CREATE",
+                "root_issuer_state_create",
+            ),
+            ("ACTION_ISSUER_ROOT_PROXY", "issuer_root_proxy"),
+            ("ACTION_ISSUER_ROOT_OR_ISSUER", "issuer_root_or_issuer"),
+            ("ACTION_ISSUER_DIRECT", "issuer_direct"),
+            (
+                "ACTION_ISSUER_REVOCATION_DISABLE",
+                "issuer_revocation_disable",
+            ),
         ];
 
         for (contract_const, label) in expected {
@@ -468,6 +548,10 @@ mod tests {
                 "publisher",
                 "package_address",
             ]
+        );
+        assert_eq!(
+            parse_contract_struct_fields("CredentialRevoked"),
+            vec!["issuer_state_id", "credential_id_digest", "issuer_sequence"]
         );
     }
 

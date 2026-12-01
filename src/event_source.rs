@@ -14,7 +14,10 @@ use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
 use crate::config::{EventSourceMode, IndexerConfig};
-use crate::domain::{EVENT_BULLETIN_INITIALIZED, EVENT_GOVERNANCE_EXECUTION, SuiEventEnvelope};
+use crate::domain::{
+    EVENT_BULLETIN_INITIALIZED, EVENT_CREDENTIAL_REVOKED, EVENT_GOVERNANCE_EXECUTION,
+    SuiEventEnvelope,
+};
 use crate::grpc::SuiGrpcClient;
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -53,7 +56,9 @@ pub fn build_event_source(
     grpc_client: SuiGrpcClient,
 ) -> anyhow::Result<Arc<dyn BulletinEventSource>> {
     match config.sync.event_source {
-        EventSourceMode::EventQuery => Ok(Arc::new(GraphQlEventSource::new(config.clone())?)),
+        EventSourceMode::EventQuery => Ok(Arc::new(
+            GraphQlEventSource::new(config.clone())?.with_grpc(grpc_client),
+        )),
         EventSourceMode::CheckpointAudit => Ok(Arc::new(CheckpointAuditEventSource::new(
             config.clone(),
             grpc_client,
@@ -67,6 +72,7 @@ pub struct GraphQlEventSource {
     endpoint: String,
     event_types: Vec<String>,
     emitting_package_ids: Vec<String>,
+    grpc_client: Option<SuiGrpcClient>,
 }
 
 impl GraphQlEventSource {
@@ -92,9 +98,16 @@ impl GraphQlEventSource {
             event_types: vec![
                 format!("{package}::bulletin::{EVENT_BULLETIN_INITIALIZED}"),
                 format!("{package}::bulletin::{EVENT_GOVERNANCE_EXECUTION}"),
+                format!("{package}::bulletin::{EVENT_CREDENTIAL_REVOKED}"),
             ],
             emitting_package_ids,
+            grpc_client: None,
         })
+    }
+
+    fn with_grpc(mut self, grpc_client: SuiGrpcClient) -> Self {
+        self.grpc_client = Some(grpc_client);
+        self
     }
 
     #[cfg(test)]
@@ -168,12 +181,37 @@ impl BulletinEventSource for GraphQlEventSource {
             page.rpc_requests += 1;
             page.has_next_page |= connection.page_info.has_next_page;
             for node in connection.nodes {
-                let envelope = graph_ql_event_to_envelope(
+                let mut envelope = graph_ql_event_to_envelope(
                     &self.config.chain.package_id,
                     event_type,
                     node,
                     page.events.len() as u64,
                 )?;
+                let requires_context = envelope.event_type.ends_with(EVENT_CREDENTIAL_REVOKED)
+                    || envelope.event_type.ends_with(EVENT_GOVERNANCE_EXECUTION)
+                        && envelope
+                            .parsed_json
+                            .get("event_type")
+                            .and_then(parse_u64_json)
+                            .is_some_and(|action| matches!(action, 61..=63 | 71..=74));
+                if requires_context && let Some(grpc_client) = &self.grpc_client {
+                    let context = grpc_client.transaction_context(&envelope.tx_digest).await?;
+                    page.rpc_requests += 2;
+                    let graph_sender = envelope.raw_json.get("sender").and_then(Value::as_str);
+                    let transaction_sender = context.get("sender").and_then(Value::as_str);
+                    if graph_sender.is_none() || graph_sender != transaction_sender {
+                        bail!(
+                            "GraphQL sender does not match transaction sender for {}",
+                            envelope.tx_digest
+                        );
+                    }
+                    envelope.checkpoint = context.get("checkpoint").and_then(Value::as_u64);
+                    let raw = envelope
+                        .raw_json
+                        .as_object_mut()
+                        .context("event raw JSON must be an object")?;
+                    raw.insert("transactionContext".to_string(), context);
+                }
                 if !self.emitting_package_ids.is_empty()
                     && !self
                         .emitting_package_ids
@@ -537,6 +575,7 @@ mod tests {
                     "{}::bulletin::GovernanceExecutionEvent",
                     config.chain.package_id
                 ),
+                format!("{}::bulletin::CredentialRevoked", config.chain.package_id),
             ]
         );
     }
@@ -553,6 +592,7 @@ mod tests {
             &[
                 "0x111::bulletin::BulletinInitializedEvent".to_string(),
                 "0x111::bulletin::GovernanceExecutionEvent".to_string(),
+                "0x111::bulletin::CredentialRevoked".to_string(),
             ]
         );
         assert_eq!(

@@ -1646,6 +1646,15 @@ fn json_u64(value: &serde_json::Value, name: &str) -> anyhow::Result<u64> {
     let value = json_value(value, name).with_context(|| format!("missing object field {name}"))?;
     value
         .as_u64()
+        .or_else(|| {
+            value.as_f64().and_then(|number| {
+                (number.is_finite()
+                    && number >= 0.0
+                    && number.fract() == 0.0
+                    && number <= u64::MAX as f64)
+                    .then_some(number as u64)
+            })
+        })
         .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
         .with_context(|| format!("invalid u64 object field {name}"))
 }
@@ -1850,6 +1859,14 @@ mod tests {
             .upsert_static_config("0xpackage", Some("0xbulletin"))
             .unwrap();
         store
+    }
+
+    #[test]
+    fn object_u64_accepts_integral_grpc_json_numbers_only() {
+        assert_eq!(json_u64(&json!({"value": 1.0}), "value").unwrap(), 1);
+        assert_eq!(json_u64(&json!({"value": "2"}), "value").unwrap(), 2);
+        assert!(json_u64(&json!({"value": 1.5}), "value").is_err());
+        assert!(json_u64(&json!({"value": -1.0}), "value").is_err());
     }
 
     fn envelope(tx: &str, seq: u64, checkpoint: u64) -> SuiEventEnvelope {

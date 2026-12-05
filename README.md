@@ -6,6 +6,8 @@ Email: jlxufly@gmail.com
 
 # OAN Trust Indexer
 
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 `oan-trust-indexer` is a Rust read-side service for the OpenAgenet (OAN)
 on-chain bulletin in the Internet of Agents (IoA). It indexes blockchain
 governance events, materializes infrastructure authorization state, and exposes
@@ -20,11 +22,55 @@ trust decisions. Service nodes use its projection together with Root-issued
 authorization credentials; the indexer alone does not make a node fully
 trusted.
 
-## License
+The service exists so every runtime consumer does not need to embed a Sui
+client, replay governance history, understand package upgrades, or maintain its
+own event cursor. It converts chain-specific events into stable, subject-oriented
+HTTP projections while retaining source sequence, transaction, digest, time,
+freshness, and gap information for independent review.
 
-This governance and trust infrastructure repository is licensed under
-`Apache-2.0`. Brand and official OpenAgenet (OAN) identity rights are reserved
-separately.
+Root uses the projection when issuing or evaluating infrastructure authority;
+Registrar and Discovery nodes use it when interpreting current and historical
+authorization; Identity Runtime can combine it with VC status during VP
+verification; and operations tooling uses it to compare chain state with the
+network's active configuration.
+
+The indexer is suitable for the official network and for third-party operators
+that need their own governance read surface. Running an indexer does not grant
+governance or node authority: it provides a verifiable read model whose
+freshness and completeness remain visible to the caller.
+
+## Current Capabilities
+
+- Sui event-query synchronization with cursor persistence
+- checkpoint-audit synchronization for historical and recovery checks
+- current and historical infrastructure authorization projections
+- Registrar, Discovery, and third-party VC issuer views
+- credential-revocation event projection and issuer sequence tracking
+- support for original and upgraded Sui package event identifiers
+- health, freshness, gap, and synchronization diagnostics
+- typed configuration with offline validation and redacted inspection
+
+Two complementary synchronization modes are implemented. Event-query mode is
+the normal low-latency path and persists a paginated event cursor. Checkpoint
+audit mode scans accepted emitting packages through Sui gRPC and is used for
+historical reconstruction, gap investigation, and upgrade verification. Both
+paths feed the same deterministic projection and raw-event evidence store.
+
+The authorization projection supports current and point-in-time questions for
+one exact subject. Callers can determine whether a Registrar, Discovery node,
+or VC issuer was governance-active at credential issuance and whether it is
+active now, without inferring subject history from a bounded page of unrelated
+events.
+
+The credential-revocation projection records the issuer, credential identifier
+digest, monotonic issuer sequence, transaction and event position needed to
+answer revocation checks. It does not become a credential repository: complete
+VC retrieval remains the responsibility of the issuing Registrar or VC issuer.
+
+Health and status outputs expose the active source mode, cursor, last sync,
+latest governance sequence, accepted package set, digest-gap indicators, and
+checkpoint lag. Runtime consumers can therefore fail closed on stale or
+incomplete evidence instead of treating any HTTP response as current trust.
 
 ## Quick Start
 
@@ -61,6 +107,8 @@ GET  /v1/subjects/{subject_type}/{subject_did}/governance-at?at_ms={unix_ms}
 GET  /v1/subjects/{subject_type}/{subject_did}/authorized
 GET  /v1/events
 GET  /v1/raw-events
+GET  /v1/revocations/check?issuer_did={did}&credential_id_digest={digest}
+GET  /v1/revocations/events
 POST /v1/admin/sync-once
 ```
 
@@ -148,3 +196,17 @@ The SQLite path stays relative to the process working directory (not the TOML).
 No SQLx pool or DID verification runtime is added. `chain.request_timeout_ms`
 continues to apply to event-query HTTP requests, not to the existing gRPC client.
 Contract consistency tests require the sibling `oan-bulletin-contracts` repository.
+
+## Build and Test
+
+```powershell
+cargo fmt --all --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-targets
+```
+
+## License
+
+This governance and trust infrastructure repository is licensed under
+`Apache-2.0`. Brand and official OpenAgenet (OAN) identity rights are reserved
+separately.
